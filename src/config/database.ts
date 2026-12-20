@@ -1,4 +1,4 @@
-﻿import prisma, { isDbConnected, connectDB } from '../lib/prisma.ts';
+import prisma, { isDbConnected, connectDB } from '../lib/prisma.ts';
 
 /**
  * Database initialization and health check utility.
@@ -16,12 +16,23 @@ export async function testConnection(): Promise<boolean> {
 
 /**
  * Returns the current database connection health status.
+ * Executes a lightweight `SELECT 1` ping so idle pools stay warm and real
+ * connectivity is verified on `/api/health`.
  */
-export function getDatabaseHealth() {
-  return {
-    connected: isDbConnected(),
-    database: 'liyanage_distributors',
-  };
+export async function getDatabaseHealth() {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    return {
+      connected: true,
+      database: 'liyanage_distributors',
+    };
+  } catch (error) {
+    console.error('[db] Health ping failed:', error);
+    return {
+      connected: isDbConnected() && false,
+      database: 'liyanage_distributors',
+    };
+  }
 }
 
 export { prisma };

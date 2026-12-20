@@ -1,4 +1,4 @@
-import prisma from '../lib/prisma.ts';
+import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { PaymentMethod } from '@prisma/client';
 
 interface PaymentPayload {
@@ -621,7 +621,7 @@ const invoiceController = {
    * Create a new invoice with dynamic balance calculations.
    * balanceDue = amount - received (calculated server-side).
    */
-  async create(req, res) {
+  async create(req, res, next) {
     try {
       const {
         storeId,
@@ -724,7 +724,7 @@ const invoiceController = {
       res.status(201).json({ success: true, data: invoice });
     } catch (error) {
       console.error('Error creating invoice:', error);
-      res.status(500).json({ success: false, error: error.message });
+      next(error);
     }
   },
 
@@ -733,7 +733,7 @@ const invoiceController = {
    * Update invoice fields. For sensitive financial fields (amount, received),
    * updates are propagated through payment collection instead.
    */
-  async update(req, res) {
+  async update(req, res, next) {
     try {
       const { id } = req.params;
       const {
@@ -895,49 +895,60 @@ const invoiceController = {
       });
       const paymentIsBankBased = paymentMethodValue === PaymentMethod.cheque || paymentMethodValue === PaymentMethod.bank_transfer;
 
-      const mutationResult = await prisma.$transaction(async (tx) => {
-        await tx.invoice.update({
-          where: { id },
-          data: updateData,
-        });
+      // Use bounded transaction timeout (maxWait: 10s, timeout: 20s) and retry transient P2034 write conflicts.
+      // Batched with Promise.all and avoids redundant full-table ledger scans inside the write lock.
+      const mutationResult = await withTransactionRetry(
+        async (tx) => {
+          const writeOps: Promise<any>[] = [
+            tx.invoice.update({
+              where: { id },
+              data: updateData,
+            }),
+          ];
 
-        if (shouldCreatePayment) {
-          await tx.payment.create({
-            data: {
-              invoiceId: id,
-              date: date ? new Date(date) : new Date(),
-              amountPaid: paymentAmountToCreate,
-              description: normalizeOptionalText(paymentDescription),
-              paymentMethod: paymentMethodValue,
-              chequeNo: paymentIsBankBased ? normalizedChequeNo : null,
-              bankName: paymentIsBankBased ? normalizedBankName : null,
-              branchName: paymentIsBankBased ? normalizedBranchName : null,
-            },
-          });
-        }
+          if (shouldCreatePayment) {
+            writeOps.push(
+              tx.payment.create({
+                data: {
+                  invoiceId: id,
+                  date: date ? new Date(date) : new Date(),
+                  amountPaid: paymentAmountToCreate,
+                  description: normalizeOptionalText(paymentDescription),
+                  paymentMethod: paymentMethodValue,
+                  chequeNo: paymentIsBankBased ? normalizedChequeNo : null,
+                  bankName: paymentIsBankBased ? normalizedBankName : null,
+                  branchName: paymentIsBankBased ? normalizedBranchName : null,
+                },
+              }),
+            );
+          }
 
-        const invoice = await tx.invoice.findUnique({
-          where: { id },
-          include: {
-            store: { select: { id: true, name: true } },
-            salesPerson: { select: { id: true, name: true } },
-            payments: {
-              orderBy: { date: 'desc' },
-              select: { id: true, date: true, amountPaid: true, description: true, paymentMethod: true, chequeNo: true, bankName: true, branchName: true },
-            },
-          },
-        });
+          await Promise.all(writeOps);
 
-        await recomputeStoreOutstandingBalance(tx, existing.storeId);
-        await compileLedgerAggregates(tx);
+          const [invoice] = await Promise.all([
+            tx.invoice.findUnique({
+              where: { id },
+              include: {
+                store: { select: { id: true, name: true } },
+                salesPerson: { select: { id: true, name: true } },
+                payments: {
+                  orderBy: { date: 'desc' },
+                  select: { id: true, date: true, amountPaid: true, description: true, paymentMethod: true, chequeNo: true, bankName: true, branchName: true },
+                },
+              },
+            }),
+            recomputeStoreOutstandingBalance(tx, existing.storeId),
+          ]);
 
-        return invoice;
-      });
+          return invoice;
+        },
+        { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+      );
 
       res.json({ success: true, data: mutationResult });
     } catch (error) {
       console.error('Error updating invoice:', error);
-      res.status(500).json({ success: false, error: error.message });
+      next(error);
     }
   },
 
@@ -945,29 +956,33 @@ const invoiceController = {
    * DELETE /api/invoices/:id
    * Soft-delete or hard-delete an invoice.
    */
-  async delete(req, res) {
+  async delete(req, res, next) {
     try {
       const { id } = req.params;
 
-      const deletionResult = await prisma.$transaction(async (tx) => {
-        const invoice = await tx.invoice.findUnique({
-          where: { id },
-          select: { id: true, storeId: true },
-        });
+      const deletionResult = await withTransactionRetry(
+        async (tx) => {
+          const invoice = await tx.invoice.findUnique({
+            where: { id },
+            select: { id: true, storeId: true },
+          });
 
-        if (!invoice) {
-          return null;
-        }
+          if (!invoice) {
+            return null;
+          }
 
-        await tx.invoice.delete({ where: { id } });
-        const remainingPayments = await tx.payment.count({ where: { invoiceId: id } });
-        const invoiceStillExists = await tx.invoice.findUnique({ where: { id }, select: { id: true } });
+          await tx.invoice.delete({ where: { id } });
 
-        await recomputeStoreOutstandingBalance(tx, invoice.storeId);
-        await compileLedgerAggregates(tx);
+          const [remainingPayments, invoiceStillExists] = await Promise.all([
+            tx.payment.count({ where: { invoiceId: id } }),
+            tx.invoice.findUnique({ where: { id }, select: { id: true } }),
+            recomputeStoreOutstandingBalance(tx, invoice.storeId),
+          ]);
 
-        return { remainingPayments, invoiceStillExists };
-      });
+          return { remainingPayments, invoiceStillExists };
+        },
+        { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+      );
 
       if (!deletionResult) {
         return res.status(404).json({ success: false, error: 'Invoice not found' });
@@ -980,7 +995,7 @@ const invoiceController = {
       res.json({ success: true, message: 'Invoice deleted permanently.' });
     } catch (error) {
       console.error('Error deleting invoice:', error);
-      res.status(500).json({ success: false, error: error.message });
+      next(error);
     }
   },
 };

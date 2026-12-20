@@ -6,6 +6,7 @@ import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import router from './routes/index.ts';
+import { errorHandler } from './middlewares/errorHandler.middleware.ts';
 // Import singleton Prisma instance and connection handlers
 import prisma, { connectDB, isDbConnected } from './lib/prisma.ts';
 
@@ -89,29 +90,8 @@ app.use((req, res) => {
   });
 });
 
-// --- Global Error Handler ---
-app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('[lsnode] Unhandled Error:', err);
-
-  const origin = req.headers.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  }
-
-  // Gracefully resolve HTTP status code from AppError (statusCode) or Express status, defaulting to 500
-  const statusCode =
-    typeof err.statusCode === 'number'
-      ? err.statusCode
-      : typeof err.status === 'number'
-      ? err.status
-      : 500;
-
-  res.status(statusCode).json({
-    success: false,
-    error: err.message || 'Internal server error',
-  });
-});
+// --- Global Error Handler (handles AppError + Prisma P2002/P2025/P2028/P2034) ---
+app.use(errorHandler);
 
 // -- HTTP Server & OpenLiteSpeed lsnode Dual Support -----------
 const httpServer = createServer(app);
@@ -126,11 +106,11 @@ async function startServer() {
   console.log('  Ledger Management System (Production lsnode)');
   console.log('=============================================================\n');
 
-  // Establish MariaDB connection pool handshake (Pool limit: 5)
+  // Establish MariaDB connection pool handshake (Pool limit: 15)
   await connectDB();
   const connected = isDbConnected();
   if (connected) {
-    console.log('[db] MariaDB connected successfully (Pool limit: 5)');
+    console.log('[db] MariaDB connected successfully (Pool limit: 15)');
   } else {
     console.error('[warn] Database unavailable. Verify connection string.');
   }

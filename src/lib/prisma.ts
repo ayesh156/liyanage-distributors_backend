@@ -1,5 +1,5 @@
-﻿import 'dotenv/config';
-import { PrismaClient } from '@prisma/client';
+import 'dotenv/config';
+import { Prisma, PrismaClient } from '@prisma/client';
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
@@ -13,11 +13,12 @@ if (!rawUrl) {
   );
 }
 
-// Prisma connection-pool parameters are configured here for production load and connection stability.
+// Prisma connection-pool parameters are configured here for production load, keep-alive, and connection stability.
 const dbUrl = new URL(rawUrl);
 dbUrl.searchParams.set('connection_limit', '15');
 dbUrl.searchParams.set('connect_timeout', '20');
 dbUrl.searchParams.set('pool_timeout', '30');
+dbUrl.searchParams.set('socket_timeout', '30');
 
 export const prisma =
   globalForPrisma.prisma ??
@@ -51,7 +52,7 @@ export async function connectDB(): Promise<void> {
     const databaseName = dbUrl.pathname.replace(/^\//, '');
 
     // Standardized database engine logging without emojis or broken encodings
-    console.log('[db] Prisma Native Engine connected successfully (Pool limit: 5)');
+    console.log('[db] Prisma Native Engine connected successfully (Pool limit: 15)');
     
   } catch (error) {
     isConnected = false;
@@ -72,6 +73,47 @@ export async function disconnectDB(): Promise<void> {
   } catch (error) {
     console.error('❌ Database disconnect failed:', error);
     throw error;
+  }
+}
+
+export interface TransactionRetryOptions {
+  maxWait?: number;
+  timeout?: number;
+  maxRetries?: number;
+}
+
+/**
+ * Executes a Prisma interactive transaction with explicit `maxWait`/`timeout`
+ * bounds and automatic exponential-backoff retry on transient `P2034`
+ * (write conflict / deadlock) errors.
+ */
+export async function withTransactionRetry<T>(
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+  options: TransactionRetryOptions = {},
+): Promise<T> {
+  const { maxWait = 10000, timeout = 20000, maxRetries = 2 } = options;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await prisma.$transaction(fn, { maxWait, timeout });
+    } catch (error: any) {
+      const isWriteConflict =
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2034';
+
+      if (isWriteConflict && attempt < maxRetries) {
+        attempt += 1;
+        const backoffMs = 100 * Math.pow(2, attempt - 1);
+        console.warn(
+          `[db] Transient P2034 write conflict on transaction; retrying attempt ${attempt}/${maxRetries} in ${backoffMs}ms`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        continue;
+      }
+
+      throw error;
+    }
   }
 }
 

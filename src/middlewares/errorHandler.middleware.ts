@@ -31,6 +31,26 @@ function handlePrismaForeignKeyError(err: Prisma.PrismaClientKnownRequestError):
 }
 
 /**
+ * Handles Prisma's P2028 transaction API timeout error.
+ */
+function handlePrismaTransactionTimeoutError(): AppError {
+  return new AppError(
+    'The database transaction timed out under concurrent load. Please try again.',
+    503,
+  );
+}
+
+/**
+ * Handles Prisma's P2034 write conflict / deadlock error.
+ */
+function handlePrismaWriteConflictError(): AppError {
+  return new AppError(
+    'A concurrent update conflicted with this record. Please try again.',
+    409,
+  );
+}
+
+/**
  * Maps known Prisma error codes to user-friendly AppError instances.
  */
 function handlePrismaError(err: Prisma.PrismaClientKnownRequestError): AppError {
@@ -41,6 +61,10 @@ function handlePrismaError(err: Prisma.PrismaClientKnownRequestError): AppError 
       return handlePrismaNotFoundError(err);
     case 'P2003':
       return handlePrismaForeignKeyError(err);
+    case 'P2028':
+      return handlePrismaTransactionTimeoutError();
+    case 'P2034':
+      return handlePrismaWriteConflictError();
     default:
       console.error(`[PRISMA] Unhandled error code ${err.code}:`, err.message);
       return new AppError('A database error occurred. Please try again.', 500);
@@ -52,17 +76,23 @@ function handlePrismaError(err: Prisma.PrismaClientKnownRequestError): AppError 
  *
  * Handles:
  * 1. AppError instances (known operational errors)
- * 2. Prisma client known request errors (P2002, P2025, P2003)
+ * 2. Prisma client known request errors (P2002, P2025, P2003, P2028, P2034)
  * 3. Prisma validation errors
  * 4. JSON parse errors (malformed body)
  * 5. Generic/unexpected errors (sanitised in production)
  */
 export function errorHandler(
   err: any,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction,
 ): void {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+
   let error: AppError;
 
   if (err instanceof AppError) {

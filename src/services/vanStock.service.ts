@@ -471,31 +471,56 @@ export const VanStockService = {
     });
 
     if (!manifest) {
-      manifest = await prisma.dailyVanManifest.create({
-        data: {
-          manifestNo: generateManifestNo(targetDate, 1),
-          manifestDate: targetDate,
-          vehicleId,
-          vehicleNumber: vehicle.vehicleNumber,
-          driverName: vehicle.driverName,
-          routeId: vehicle.routeId,
-          routeName: vehicle.routeName,
-          salesPersonId: vehicle.salesPersonId,
-          repName: vehicle.repName,
-          repPhone: vehicle.repPhone,
-          ownerSignatureData: null,
-          ownerSignedBy: null,
-          ownerSignedAt: null,
-          status: 'DRAFT',
-          manifestRevision: 1,
-          uncheckedCount: totalUnits > 0 ? vanItems.length : 0,
-          totalUnits,
-          totalValue: Math.round(totalValue * 100) / 100,
-          morningCheckedItems: [],
-          eveningCheckedItems: [],
-          itemsSnapshot: itemsList as any,
-        },
-      });
+      const manifestNo = generateManifestNo(targetDate, 1);
+      try {
+        manifest = await prisma.dailyVanManifest.create({
+          data: {
+            manifestNo,
+            manifestDate: targetDate,
+            vehicleId,
+            vehicleNumber: vehicle.vehicleNumber,
+            driverName: vehicle.driverName,
+            routeId: vehicle.routeId,
+            routeName: vehicle.routeName,
+            salesPersonId: vehicle.salesPersonId,
+            repName: vehicle.repName,
+            repPhone: vehicle.repPhone,
+            ownerSignatureData: null,
+            ownerSignedBy: null,
+            ownerSignedAt: null,
+            status: 'DRAFT',
+            manifestRevision: 1,
+            uncheckedCount: totalUnits > 0 ? vanItems.length : 0,
+            totalUnits,
+            totalValue: Math.round(totalValue * 100) / 100,
+            morningCheckedItems: [],
+            eveningCheckedItems: [],
+            itemsSnapshot: itemsList as any,
+          },
+        });
+      } catch (err: any) {
+        // Idempotent P2002 race-condition guard: if a concurrent request created the
+        // same daily manifest between findFirst() and create(), fetch and return it.
+        if (err?.code === 'P2002') {
+          manifest =
+            (await prisma.dailyVanManifest.findUnique({ where: { manifestNo } })) ||
+            (await prisma.dailyVanManifest.findFirst({
+              where: {
+                vehicleId,
+                manifestDate: {
+                  gte: dayStart,
+                  lte: dayEnd,
+                },
+              },
+              orderBy: [{ manifestRevision: 'desc' }, { createdAt: 'desc' }],
+            }));
+          if (!manifest) {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
     }
 
     return {
@@ -2342,9 +2367,14 @@ export const VanStockService = {
       }
 
       if (!manifest) {
-        manifest = await tx.dailyVanManifest.create({
-          data: {
-            manifestNo: generateManifestNo(targetDate, 1),
+        const manifestNo = generateManifestNo(targetDate, 1);
+        manifest = await tx.dailyVanManifest.upsert({
+          where: { manifestNo },
+          update: {
+            eveningCheckedItems: eveningCheckedItems as any,
+          },
+          create: {
+            manifestNo,
             manifestDate: targetDate,
             vehicleId,
             status: 'DRAFT',

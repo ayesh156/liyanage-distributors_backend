@@ -792,11 +792,14 @@ export const WarehouseService = {
     try {
       if ((prisma as any).category) {
         const existing = await (prisma as any).category.findUnique({ where: { id } });
+        if (!existing) {
+          throw new AppError('Category not found.', 404);
+        }
         const updated = await (prisma as any).category.update({
           where: { id },
           data: { name },
         });
-        if (existing && existing.name !== name) {
+        if (existing.name !== name) {
           await prisma.product.updateMany({
             where: { category: existing.name },
             data: { category: name },
@@ -805,8 +808,11 @@ export const WarehouseService = {
         return updated;
       }
     } catch (err: any) {
+      if (err.code === 'P2025') {
+        throw new AppError('Category not found.', 404);
+      }
       if (err.code === 'P2002') {
-        throw new AppError('Category with this name already exists.', 400);
+        throw new AppError('Category with this name already exists.', 409);
       }
       throw err;
     }

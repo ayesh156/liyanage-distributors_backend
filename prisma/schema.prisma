@@ -147,6 +147,7 @@ model Invoice {
 
   @@index([documentNo])
   @@index([storeId])
+  @@index([storeId, status, balanceDue])
   @@index([salesPersonId])
   @@index([date])
   @@index([status])
@@ -394,6 +395,7 @@ model DailyVanManifest {
 
   @@index([vehicleId])
   @@index([manifestDate])
+  @@index([vehicleId, manifestDate])
   @@map("daily_van_manifests")
 }
 

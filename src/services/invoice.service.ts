@@ -1,4 +1,4 @@
-import prisma from '../lib/prisma.ts';
+import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { AppError } from '../utils/appError.ts';
 import {
   InvoiceDTO,
@@ -378,53 +378,56 @@ export class InvoiceService {
       else invoiceStatus = 'pending';
     }
 
-    // Execute everything in a $transaction for atomicity
-    const result = await prisma.$transaction(async (tx) => {
-      // Create the invoice
-      const invoice = await tx.invoice.create({
-        data: {
-          documentNo: providedDocumentNo,
-          date: input.date ? new Date(input.date) : new Date(),
-          docType: input.docType || 'Invoice',
-          description: safeDescription,
-          amount: amountDecimal,
-          received: receivedDecimal,
-          balanceDue,
-          status: invoiceStatus as any,
-          chequeNo: normalizeOptionalText((input as any).chequeNo) ?? null,
-          storeId: input.storeId,
-          salesPersonId: input.salesPersonId,
-        },
-        include: {
-          store: { select: { id: true, name: true } },
-          salesPerson: { select: { id: true, name: true } },
-        },
-      });
-
-      // If there's an initial payment, record it automatically
-      if (receivedDecimal > 0) {
-        await tx.payment.create({
+    // Execute everything in a bounded $transaction for atomicity
+    const result = await withTransactionRetry(
+      async (tx) => {
+        // Create the invoice
+        const invoice = await tx.invoice.create({
           data: {
-            invoiceId: invoice.id,
-            date: invoice.date,
-            amountPaid: receivedDecimal,
+            documentNo: providedDocumentNo,
+            date: input.date ? new Date(input.date) : new Date(),
+            docType: input.docType || 'Invoice',
             description: safeDescription,
-            paymentMethod: resolvePaymentMethodValue(input as any) as any,
-            chequeNo: input.chequeNo || null,
+            amount: amountDecimal,
+            received: receivedDecimal,
+            balanceDue,
+            status: invoiceStatus as any,
+            chequeNo: normalizeOptionalText((input as any).chequeNo) ?? null,
+            storeId: input.storeId,
+            salesPersonId: input.salesPersonId,
+          },
+          include: {
+            store: { select: { id: true, name: true } },
+            salesPerson: { select: { id: true, name: true } },
           },
         });
-      }
 
-      // Fetch complete invoice with payments
-      return tx.invoice.findUnique({
-        where: { id: invoice.id },
-        include: {
-          store: true,
-          salesPerson: true,
-          payments: { orderBy: { date: 'desc' } },
-        },
-      });
-    });
+        // If there's an initial payment, record it automatically
+        if (receivedDecimal > 0) {
+          await tx.payment.create({
+            data: {
+              invoiceId: invoice.id,
+              date: invoice.date,
+              amountPaid: receivedDecimal,
+              description: safeDescription,
+              paymentMethod: resolvePaymentMethodValue(input as any) as any,
+              chequeNo: input.chequeNo || null,
+            },
+          });
+        }
+
+        // Fetch complete invoice with payments
+        return tx.invoice.findUnique({
+          where: { id: invoice.id },
+          include: {
+            store: true,
+            salesPerson: true,
+            payments: { orderBy: { date: 'desc' } },
+          },
+        });
+      },
+      { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+    );
 
     return toDTO(result);
   }
@@ -524,41 +527,50 @@ export class InvoiceService {
     const shouldCreatePayment = paymentAmountToCreate > 0 && (receivedDelta > 0 || paymentMetadataProvided || explicitPaymentAmount > 0);
     const paymentMethodValue = resolvePaymentMethodValue(payload);
 
-    const updated = await prisma.$transaction(async (tx) => {
-      await tx.invoice.update({
-        where: { id },
-        data: updateData,
-      });
+    const updated = await withTransactionRetry(
+      async (tx) => {
+        const writeOps: Promise<any>[] = [
+          tx.invoice.update({
+            where: { id },
+            data: updateData,
+          }),
+        ];
 
-      if (shouldCreatePayment) {
-        await tx.payment.create({
-          data: {
-            invoiceId: id,
-            date: payload.date ? new Date(payload.date) : new Date(),
-            amountPaid: paymentAmountToCreate,
-            description: normalizeOptionalText(payload.paymentDescription),
-            paymentMethod: paymentMethodValue as any,
-            chequeNo: chequeTransaction ? normalizedChequeNo : null,
-            bankName: chequeTransaction ? normalizedBankName : null,
-            branchName: chequeTransaction ? normalizedBranchName : null,
-          },
-        });
-      }
+        if (shouldCreatePayment) {
+          writeOps.push(
+            tx.payment.create({
+              data: {
+                invoiceId: id,
+                date: payload.date ? new Date(payload.date) : new Date(),
+                amountPaid: paymentAmountToCreate,
+                description: normalizeOptionalText(payload.paymentDescription),
+                paymentMethod: paymentMethodValue as any,
+                chequeNo: chequeTransaction ? normalizedChequeNo : null,
+                bankName: chequeTransaction ? normalizedBankName : null,
+                branchName: chequeTransaction ? normalizedBranchName : null,
+              },
+            }),
+          );
+        }
 
-      const updatedInvoice = await tx.invoice.findUnique({
-        where: { id },
-        include: {
-          store: { select: { id: true, name: true } },
-          salesPerson: { select: { id: true, name: true } },
-          payments: { orderBy: { date: 'desc' } },
-        },
-      });
+        await Promise.all(writeOps);
 
-      await recomputeStoreOutstandingBalance(tx, existing.storeId);
-      await compileLedgerAggregates(tx);
+        const [updatedInvoice] = await Promise.all([
+          tx.invoice.findUnique({
+            where: { id },
+            include: {
+              store: { select: { id: true, name: true } },
+              salesPerson: { select: { id: true, name: true } },
+              payments: { orderBy: { date: 'desc' } },
+            },
+          }),
+          recomputeStoreOutstandingBalance(tx, existing.storeId),
+        ]);
 
-      return updatedInvoice;
-    });
+        return updatedInvoice;
+      },
+      { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+    );
 
     return toDTO(updated);
   }
@@ -581,23 +593,27 @@ export class InvoiceService {
 
     if (existing._count.payments > 0) {
       // Soft delete - cancel the invoice
-      await prisma.$transaction(async (tx) => {
-        await tx.invoice.update({
-          where: { id },
-          data: { status: 'cancelled', balanceDue: 0 },
-        });
-        await recomputeStoreOutstandingBalance(tx, existing.storeId);
-        await compileLedgerAggregates(tx);
-      });
+      await withTransactionRetry(
+        async (tx) => {
+          await tx.invoice.update({
+            where: { id },
+            data: { status: 'cancelled', balanceDue: 0 },
+          });
+          await recomputeStoreOutstandingBalance(tx, existing.storeId);
+        },
+        { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+      );
       return { softDeleted: true };
     }
 
     // No payments - hard delete
-    await prisma.$transaction(async (tx) => {
-      await tx.invoice.delete({ where: { id } });
-      await recomputeStoreOutstandingBalance(tx, existing.storeId);
-      await compileLedgerAggregates(tx);
-    });
+    await withTransactionRetry(
+      async (tx) => {
+        await tx.invoice.delete({ where: { id } });
+        await recomputeStoreOutstandingBalance(tx, existing.storeId);
+      },
+      { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+    );
     return { softDeleted: false };
   }
 }
