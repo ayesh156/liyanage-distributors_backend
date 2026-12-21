@@ -6,6 +6,9 @@ const router = express.Router();
 // GET /api/invoices/outstanding - must be before /:id to avoid route param conflict
 router.get('/outstanding', invoiceController.outstanding);
 
+// GET /api/invoices/cleared - fully settled (balanceDue === 0) invoice history
+router.get('/cleared', invoiceController.cleared);
+
 // GET /api/invoices/summary - must be before /:id to avoid route param conflict
 router.get('/summary', invoiceController.summary);
 

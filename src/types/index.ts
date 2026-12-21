@@ -101,6 +101,34 @@ export type DocType = 'Invoice' | 'CreditNote' | 'DebitNote' | 'Receipt';
 export type InvoiceStatus = 'paid' | 'pending' | 'overdue' | 'cancelled';
 export type PaymentMethod = 'cash' | 'card' | 'bank_transfer' | 'credit' | 'cheque' | 'bank_slip';
 
+export interface InvoiceItemDTO {
+  id: string;
+  invoiceId: string;
+  productId: number;
+  sku: string;
+  productName: string;
+  unit: string;
+  quantity: number;
+  unitPrice: number;
+  discountPercent: number;
+  lineTotal: number;
+  deductedFromVan: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface InvoiceItemInput {
+  productId: number;
+  sku?: string;
+  productName?: string;
+  unit?: string;
+  quantity: number;
+  unitPrice?: number;
+  discountPercent?: number;
+  lineTotal?: number;
+  deductedFromVan?: boolean;
+}
+
 export interface InvoiceDTO {
   id: string;
   documentNo: string;
@@ -112,11 +140,18 @@ export interface InvoiceDTO {
   balanceDue: number;
   status: InvoiceStatus;
   chequeNo?: string;
+  hasLineItems?: boolean;
+  calculatedSubtotal?: number | null;
+  isManualTotal?: boolean;
+  roundingAdjustment?: number;
+  vehicleId?: string | null;
+  manifestId?: string | null;
   storeId: string;
   storeName?: string;
   storeRoute?: string;
   salesPersonId: string;
   salesPersonName?: string;
+  items?: InvoiceItemDTO[];
   payments?: PaymentDTO[];
   createdAt?: string;
   updatedAt?: string;
@@ -132,6 +167,10 @@ export interface CreateInvoiceInput {
   received?: number;
   chequeNo?: string;
   status?: InvoiceStatus;
+  vehicleId?: string;
+  manualTotal?: number | null;
+  isManualTotal?: boolean;
+  items?: InvoiceItemInput[];
 }
 
 export interface UpdateInvoiceInput {
@@ -139,6 +178,10 @@ export interface UpdateInvoiceInput {
   chequeNo?: string;
   status?: InvoiceStatus;
   date?: string;
+  vehicleId?: string;
+  manualTotal?: number | null;
+  isManualTotal?: boolean;
+  items?: InvoiceItemInput[];
 }
 
 // ── Payment ──

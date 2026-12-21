@@ -1,5 +1,6 @@
 import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { AppError } from '../utils/appError.ts';
+import { syncInvoiceVanStockDelta, type InvoiceStockDeltaItem } from './vanStock.service.ts';
 import {
   InvoiceDTO,
   CreateInvoiceInput,
@@ -138,11 +139,32 @@ function toDTO(record: any): InvoiceDTO {
     balanceDue: Number(record.balanceDue),
     status: record.status as InvoiceDTO['status'],
     chequeNo: record.chequeNo ?? undefined,
+    hasLineItems: Boolean(record.hasLineItems),
+    calculatedSubtotal: record.calculatedSubtotal !== null && record.calculatedSubtotal !== undefined ? Number(record.calculatedSubtotal) : null,
+    isManualTotal: Boolean(record.isManualTotal),
+    roundingAdjustment: record.roundingAdjustment !== null && record.roundingAdjustment !== undefined ? Number(record.roundingAdjustment) : 0,
+    vehicleId: record.vehicleId ?? null,
+    manifestId: record.manifestId ?? null,
     storeId: record.storeId,
     storeName: record.store?.name ?? undefined,
     storeRoute: record.store?.route ?? undefined,
     salesPersonId: record.salesPersonId,
     salesPersonName: record.salesPerson?.name ?? undefined,
+    items: record.items?.map((item: any) => ({
+      id: item.id,
+      invoiceId: item.invoiceId,
+      productId: item.productId,
+      sku: item.sku ?? '',
+      productName: item.productName,
+      unit: item.unit ?? 'Unit',
+      quantity: Number(item.quantity),
+      unitPrice: Number(item.unitPrice),
+      discountPercent: Number(item.discountPercent ?? 0),
+      lineTotal: Number(item.lineTotal),
+      deductedFromVan: Boolean(item.deductedFromVan),
+      createdAt: item.createdAt?.toISOString?.() || item.createdAt,
+      updatedAt: item.updatedAt?.toISOString?.() || item.updatedAt,
+    })),
     payments: record.payments?.map((p: any) => ({
       id: p.id,
       date: p.date?.toISOString?.() || p.date,
@@ -218,6 +240,7 @@ export class InvoiceService {
         include: {
           store: { select: { id: true, name: true, route: true } },
           salesPerson: { select: { id: true, name: true } },
+          items: { orderBy: { createdAt: 'asc' } },
           payments: {
             orderBy: { date: 'desc' },
             select: {
@@ -584,17 +607,45 @@ export class InvoiceService {
   static async delete(id: string): Promise<{ softDeleted: boolean }> {
     const existing = await prisma.invoice.findUnique({
       where: { id },
-      include: { _count: { select: { payments: true } } },
+      include: {
+        items: true,
+        store: { select: { name: true } },
+        _count: { select: { payments: true } },
+      },
     });
 
     if (!existing) {
       throw new AppError('Invoice not found', 404);
     }
 
+    const restoreVanItems = async (tx: any, reason: string) => {
+      if (existing.hasLineItems && existing.items && existing.items.length > 0) {
+        const deltas: InvoiceStockDeltaItem[] = existing.items
+          .filter((i: any) => i.deductedFromVan !== false && Number(i.quantity) > 0)
+          .map((i: any) => ({
+            productId: i.productId,
+            deltaQty: -Number(i.quantity),
+            unitPrice: Number(i.unitPrice),
+            productName: i.productName,
+          }));
+        if (deltas.length > 0) {
+          await syncInvoiceVanStockDelta(tx, {
+            vehicleId: existing.vehicleId || 'VAN-01',
+            invoiceNo: existing.documentNo,
+            storeName: existing.store?.name,
+            invoiceDate: existing.date,
+            reason,
+            deltas,
+          });
+        }
+      }
+    };
+
     if (existing._count.payments > 0) {
-      // Soft delete - cancel the invoice
+      // Soft delete - cancel the invoice and restore deducted van stock
       await withTransactionRetry(
         async (tx) => {
+          await restoreVanItems(tx, 'invoice cancelled');
           await tx.invoice.update({
             where: { id },
             data: { status: 'cancelled', balanceDue: 0 },
@@ -606,9 +657,10 @@ export class InvoiceService {
       return { softDeleted: true };
     }
 
-    // No payments - hard delete
+    // No payments - hard delete and restore deducted van stock
     await withTransactionRetry(
       async (tx) => {
+        await restoreVanItems(tx, 'invoice deleted');
         await tx.invoice.delete({ where: { id } });
         await recomputeStoreOutstandingBalance(tx, existing.storeId);
       },

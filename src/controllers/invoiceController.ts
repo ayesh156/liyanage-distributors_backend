@@ -1,5 +1,7 @@
 import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { PaymentMethod } from '@prisma/client';
+import { syncInvoiceVanStockDelta, type InvoiceStockDeltaItem } from '../services/vanStock.service.ts';
+import { AppError } from '../utils/appError.ts';
 
 interface PaymentPayload {
   paymentSelector?: unknown;
@@ -93,6 +95,93 @@ function toMoneyNumber(value) {
 function computeBalanceDue(amount, received) {
   const computedBalanceDue = parseFloat((Number(amount) - Number(received)).toFixed(2));
   return Math.max(0, Number.isFinite(computedBalanceDue) ? computedBalanceDue : 0);
+}
+
+/**
+ * Aggregates item quantities by productId for exact van stock delta reconciliation.
+ */
+function aggregateQuantitiesByProduct(items: Array<{ productId: number; quantity: number; unitPrice?: unknown; productName?: string; deductedFromVan?: boolean }>) {
+  const map = new Map<number, { quantity: number; unitPrice: number; productName: string }>();
+  for (const item of items) {
+    if (item.deductedFromVan === false) continue;
+    const pid = Number(item.productId);
+    const qty = Number(item.quantity);
+    if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) continue;
+    const existing = map.get(pid);
+    if (existing) {
+      existing.quantity = Math.round((existing.quantity + qty) * 10000) / 10000;
+    } else {
+      map.set(pid, {
+        quantity: qty,
+        unitPrice: Number(item.unitPrice) || 0,
+        productName: item.productName || `Product #${pid}`,
+      });
+    }
+  }
+  return map;
+}
+
+/**
+ * Normalizes incoming invoice line items against the Product catalog and computes
+ * authoritative line totals and calculatedSubtotal.
+ */
+async function buildNormalizedInvoiceItems(tx: any, rawItems: any[]) {
+  const productIds = Array.from(
+    new Set(
+      rawItems
+        .map((item) => Number(item.productId))
+        .filter((id) => Number.isInteger(id) && id > 0),
+    ),
+  );
+
+  if (productIds.length === 0) {
+    throw new AppError('Itemized invoice must contain valid product IDs.', 400);
+  }
+
+  const products = await tx.product.findMany({
+    where: { id: { in: productIds } },
+  });
+  const productMap = new Map<number, any>(products.map((p: any) => [p.id, p]));
+
+  let calculatedSubtotal = 0;
+  const normalizedItems = rawItems.map((raw) => {
+    const productId = Number(raw.productId);
+    const product = productMap.get(productId);
+    if (!product) {
+      throw new AppError(`Product ID ${productId} not found in catalog.`, 400);
+    }
+    const quantity = Number(raw.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new AppError(`Quantity for ${product.name} must be greater than 0.`, 400);
+    }
+
+    const unitPrice =
+      raw.unitPrice !== undefined && raw.unitPrice !== null && raw.unitPrice !== '' && Number.isFinite(Number(raw.unitPrice))
+        ? toMoneyNumber(raw.unitPrice)
+        : toMoneyNumber(product.basePrice);
+    const discountPercent =
+      raw.discountPercent !== undefined && raw.discountPercent !== null && raw.discountPercent !== '' && Number.isFinite(Number(raw.discountPercent))
+        ? Math.max(0, Math.min(100, Number(raw.discountPercent)))
+        : Number(product.companyDiscountPercent || 0);
+
+    const netUnitPrice = unitPrice * (1 - discountPercent / 100);
+    const lineTotal = toMoneyNumber(netUnitPrice * quantity);
+    calculatedSubtotal = toMoneyNumber(calculatedSubtotal + lineTotal);
+
+    return {
+      productId,
+      sku: normalizeOptionalText(raw.sku, product.sku) || '',
+      productName: normalizeOptionalText(raw.productName, product.name) || product.name,
+      unit: normalizeOptionalText(raw.unit, product.unit) || 'Unit',
+      quantity: Math.round(quantity * 10000) / 10000,
+      unitPrice,
+      discountPercent,
+      lineTotal,
+      deductedFromVan: raw.deductedFromVan !== false,
+    };
+  });
+
+  return { normalizedItems, calculatedSubtotal };
 }
 
 async function resolveUniqueInvoiceDocumentNo(inputDocumentNo) {
@@ -223,6 +312,8 @@ const invoiceController = {
         docType,
         startDate,
         endDate,
+        cleared,
+        outstandingOnly,
         page = 1,
         limit = 50,
       } = req.query;
@@ -240,6 +331,13 @@ const invoiceController = {
       if (salesPersonId) where.salesPersonId = salesPersonId;
       if (status) where.status = status;
       if (docType) where.docType = docType;
+      if (String(cleared).toLowerCase() === 'true') {
+        where.balanceDue = { lte: 0 };
+        where.status = { not: 'cancelled' };
+      } else if (String(outstandingOnly).toLowerCase() === 'true') {
+        where.balanceDue = { gt: 0 };
+        where.status = { not: 'cancelled' };
+      }
       if (startDate || endDate) {
         where.date = {};
         if (startDate) where.date.gte = new Date(startDate);
@@ -263,6 +361,9 @@ const invoiceController = {
               },
             },
             salesPerson: { select: { id: true, name: true } },
+            items: {
+              orderBy: { createdAt: 'asc' },
+            },
             payments: {
               orderBy: { date: 'desc' },
               select: {
@@ -477,6 +578,118 @@ const invoiceController = {
   },
 
   /**
+   * GET /api/invoices/cleared
+   * Dedicated Cleared / Paid Invoice History endpoint (balanceDue === 0).
+   * Keeps settled cash/paid bills separate from active outstanding lists while
+   * preserving full line items, manual total override metadata, and payments.
+   */
+  async cleared(req, res) {
+    try {
+      const {
+        storeId,
+        salesPersonId,
+        search,
+        startDate,
+        endDate,
+        page = 1,
+        limit = 100,
+      } = req.query;
+
+      const where: any = {
+        status: { not: 'cancelled' },
+        balanceDue: { lte: 0 },
+      };
+
+      if (storeId) where.storeId = storeId;
+      if (salesPersonId) where.salesPersonId = salesPersonId;
+      if (search) {
+        const q = String(search).trim();
+        if (q) {
+          where.OR = [
+            { documentNo: { contains: q } },
+            { description: { contains: q } },
+            { chequeNo: { contains: q } },
+            { store: { name: { contains: q } } },
+          ];
+        }
+      }
+      if (startDate || endDate) {
+        where.date = {};
+        if (startDate) where.date.gte = new Date(startDate);
+        if (endDate) where.date.lte = new Date(endDate);
+      }
+
+      const skip = (parseInt(page) - 1) * parseInt(limit);
+
+      const [invoices, total] = await Promise.all([
+        prisma.invoice.findMany({
+          where,
+          skip,
+          take: parseInt(limit),
+          orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+          include: {
+            store: {
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+                route: { select: { id: true, name: true } },
+              },
+            },
+            salesPerson: { select: { id: true, name: true } },
+            items: {
+              orderBy: { createdAt: 'asc' },
+            },
+            payments: {
+              orderBy: { date: 'desc' },
+              select: {
+                id: true,
+                date: true,
+                amountPaid: true,
+                description: true,
+                paymentMethod: true,
+                chequeNo: true,
+                bankName: true,
+                branchName: true,
+                createdAt: true,
+                invoiceId: true,
+              },
+            },
+          },
+        }),
+        prisma.invoice.count({ where }),
+      ]);
+
+      const enriched = invoices.map((inv: any) => ({
+        ...inv,
+        payments: (inv.payments || []).map((p: any) => ({
+          ...p,
+          chequeNumber: p.chequeNo ?? null,
+          bankName: p.bankName ?? null,
+          branchName: p.branchName ?? null,
+          referenceNo: p.chequeNo ?? null,
+          notes: p.description ?? null,
+          recordedBy: inv.salesPerson?.name ?? null,
+        })),
+      }));
+
+      res.json({
+        success: true,
+        data: enriched,
+        pagination: {
+          page: parseInt(page),
+          limit: parseInt(limit),
+          total,
+          pages: Math.ceil(total / parseInt(limit)),
+        },
+      });
+    } catch (error) {
+      console.error('Error fetching cleared invoices:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  },
+
+  /**
    * GET /api/invoices/summary
    * Aggregate summary of all invoices for dashboard metrics.
    */
@@ -550,6 +763,7 @@ const invoiceController = {
         include: {
           store: true,
           salesPerson: true,
+          items: { orderBy: { createdAt: 'asc' } },
           payments: {
             orderBy: { date: 'desc' },
           },
@@ -590,6 +804,7 @@ const invoiceController = {
         include: {
           store: true,
           salesPerson: true,
+          items: { orderBy: { createdAt: 'asc' } },
           payments: { orderBy: { date: 'desc' } },
         },
       });
@@ -619,7 +834,9 @@ const invoiceController = {
   /**
    * POST /api/invoices
    * Create a new invoice with dynamic balance calculations.
-   * balanceDue = amount - received (calculated server-side).
+   * Supports both legacy lump-sum invoices (hasLineItems = false) and
+   * itemized van-stock invoices (hasLineItems = true) with manual total override
+   * and atomic daily van stock deduction inside withTransactionRetry.
    */
   async create(req, res, next) {
     try {
@@ -635,10 +852,15 @@ const invoiceController = {
         documentNo,
         docNo,
         received = 0,
+        paidInFull = false,
         chequeNo,
         bankName,
         branchName,
         status,
+        vehicleId,
+        manualTotal,
+        isManualTotal,
+        items,
       } = req.body;
 
       // Validation
@@ -652,6 +874,8 @@ const invoiceController = {
       const normalizedDocumentNo = stripTrailingNoToken(documentNo ?? docNo) || `INV-${Date.now()}`;
       const safeDocumentNo = await resolveUniqueInvoiceDocumentNo(normalizedDocumentNo);
       const safeDescription = stripTrailingNoToken(description);
+      const invoiceDate = date ? new Date(date) : new Date();
+      const hasItems = Array.isArray(items) && items.length > 0;
 
       // Verify store and sales person exist
       const [store, salesPerson] = await Promise.all([
@@ -666,63 +890,146 @@ const invoiceController = {
         return res.status(400).json({ success: false, error: 'Sales person not found' });
       }
 
-      const amountDecimal = normalizeOptionalNumber(amount);
-      const receivedDecimal = normalizeOptionalNumber(received);
-      const balanceDue = computeBalanceDue(amountDecimal, receivedDecimal);
       const resolvedPaymentMethod = resolvePaymentMethodValue({ paymentMode, paymentMethod });
       const isBankBasedMethod = resolvedPaymentMethod === PaymentMethod.cheque || resolvedPaymentMethod === PaymentMethod.bank_transfer;
       const normalizedChequeNo = normalizeOptionalText(chequeNo);
       const normalizedBankName = normalizeOptionalText(bankName);
       const normalizedBranchName = normalizeOptionalText(branchName);
+      const actorName = (req as any).user?.username || salesPerson.name;
 
-      // Determine status based on payment
-      let invoiceStatus = status;
-      if (!invoiceStatus) {
-        if (balanceDue <= 0) invoiceStatus = 'paid';
-        else if (receivedDecimal > 0) invoiceStatus = 'pending';
-        else invoiceStatus = 'pending';
-      }
+      const invoice = await withTransactionRetry(
+        async (tx) => {
+          let finalAmount = normalizeOptionalNumber(amount);
+          let calculatedSubtotal: number | null = null;
+          let isManualTotalFlag = false;
+          let roundingAdjustment = 0;
+          let normalizedItems: any[] = [];
+          let resolvedVehicleId: string | null = null;
+          let resolvedManifestId: string | null = null;
 
-      const invoice = await prisma.invoice.create({
-        data: {
-          documentNo: safeDocumentNo,
-          date: date ? new Date(date) : new Date(),
-          docType,
-          description: safeDescription,
-          amount: amountDecimal,
-          received: receivedDecimal,
-          balanceDue,
-          status: invoiceStatus,
-          chequeNo: isBankBasedMethod ? normalizedChequeNo : null,
-          bankName: isBankBasedMethod ? normalizedBankName : null,
-          branchName: isBankBasedMethod ? normalizedBranchName : null,
-          storeId,
-          salesPersonId,
+          if (hasItems) {
+            const built = await buildNormalizedInvoiceItems(tx, items);
+            normalizedItems = built.normalizedItems;
+            calculatedSubtotal = built.calculatedSubtotal;
+
+            const hasExplicitManualTotal =
+              manualTotal !== undefined && manualTotal !== null && String(manualTotal).trim() !== '';
+            if (hasExplicitManualTotal || isManualTotal === true) {
+              const rawOverride = hasExplicitManualTotal ? manualTotal : amount;
+              finalAmount = toMoneyNumber(rawOverride);
+              if (finalAmount < 0) {
+                throw new AppError('Final bill total cannot be negative.', 400);
+              }
+              roundingAdjustment = toMoneyNumber(finalAmount - calculatedSubtotal);
+              isManualTotalFlag = Boolean(isManualTotal) || Math.abs(roundingAdjustment) > 0.001;
+            } else {
+              finalAmount = calculatedSubtotal;
+              isManualTotalFlag = false;
+              roundingAdjustment = 0;
+            }
+
+            // Atomically validate & deduct sold quantities from the active van
+            const aggregated = aggregateQuantitiesByProduct(normalizedItems);
+            const deltas: InvoiceStockDeltaItem[] = Array.from(aggregated.entries()).map(
+              ([productId, info]) => ({
+                productId,
+                deltaQty: info.quantity,
+                unitPrice: info.unitPrice,
+                productName: info.productName,
+              }),
+            );
+
+            if (deltas.length > 0) {
+              const syncRes = await syncInvoiceVanStockDelta(tx, {
+                vehicleId: vehicleId || 'VAN-01',
+                invoiceNo: safeDocumentNo,
+                storeName: store.name,
+                performedBy: actorName,
+                invoiceDate,
+                deltas,
+              });
+              resolvedVehicleId = syncRes.vehicleId;
+              resolvedManifestId = syncRes.manifestId || null;
+            }
+          }
+
+          const receivedDecimal = paidInFull
+            ? finalAmount
+            : normalizeOptionalNumber(received);
+
+          if (receivedDecimal > finalAmount + 0.001) {
+            throw new AppError('Received payment cannot be greater than total invoice amount.', 400);
+          }
+
+          const balanceDue = computeBalanceDue(finalAmount, receivedDecimal);
+          let invoiceStatus = status;
+          if (!invoiceStatus) {
+            invoiceStatus = balanceDue <= 0 ? 'paid' : 'pending';
+          }
+
+          const created = await tx.invoice.create({
+            data: {
+              documentNo: safeDocumentNo,
+              date: invoiceDate,
+              docType,
+              description: safeDescription,
+              amount: finalAmount,
+              received: receivedDecimal,
+              balanceDue,
+              status: invoiceStatus,
+              chequeNo: isBankBasedMethod ? normalizedChequeNo : null,
+              bankName: isBankBasedMethod ? normalizedBankName : null,
+              branchName: isBankBasedMethod ? normalizedBranchName : null,
+              hasLineItems: hasItems,
+              calculatedSubtotal,
+              isManualTotal: isManualTotalFlag,
+              roundingAdjustment,
+              vehicleId: resolvedVehicleId,
+              manifestId: resolvedManifestId,
+              storeId,
+              salesPersonId,
+              ...(hasItems
+                ? {
+                    items: {
+                      create: normalizedItems,
+                    },
+                  }
+                : {}),
+            },
+            include: {
+              store: { select: { id: true, name: true } },
+              salesPerson: { select: { id: true, name: true } },
+              items: { orderBy: { createdAt: 'asc' } },
+            },
+          });
+
+          if (receivedDecimal > 0) {
+            await tx.payment.create({
+              data: {
+                invoiceId: created.id,
+                date: created.date,
+                amountPaid: receivedDecimal,
+                description: safeDescription,
+                paymentMethod: resolvedPaymentMethod,
+                chequeNo: isBankBasedMethod ? normalizedChequeNo : null,
+                bankName: isBankBasedMethod ? normalizedBankName : null,
+                branchName: isBankBasedMethod ? normalizedBranchName : null,
+              },
+            });
+          }
+
+          await recomputeStoreOutstandingBalance(tx, storeId);
+
+          return created;
         },
-        include: {
-          store: { select: { id: true, name: true } },
-          salesPerson: { select: { id: true, name: true } },
-        },
-      });
-
-      // If there's an initial payment, record it automatically
-      if (receivedDecimal > 0) {
-        await prisma.payment.create({
-          data: {
-            invoiceId: invoice.id,
-            date: invoice.date,
-            amountPaid: receivedDecimal,
-            description: safeDescription,
-            paymentMethod: resolvedPaymentMethod,
-            chequeNo: isBankBasedMethod ? normalizedChequeNo : null,
-            bankName: isBankBasedMethod ? normalizedBankName : null,
-            branchName: isBankBasedMethod ? normalizedBranchName : null,
-          },
-        });
-      }
+        { maxWait: 10000, timeout: 20000, maxRetries: 2 },
+      );
 
       res.status(201).json({ success: true, data: invoice });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message });
+      }
       console.error('Error creating invoice:', error);
       next(error);
     }
@@ -756,25 +1063,41 @@ const invoiceController = {
         paymentDescription,
         documentNo,
         docNo,
+        items,
+        vehicleId,
+        manualTotal,
+        isManualTotal,
       } = req.body;
 
-      const existing = await prisma.invoice.findUnique({ where: { id } });
+      const existing = await prisma.invoice.findUnique({
+        where: { id },
+        include: {
+          items: true,
+          store: { select: { id: true, name: true } },
+          salesPerson: { select: { id: true, name: true } },
+        },
+      });
       if (!existing) {
         return res.status(404).json({ success: false, error: 'Invoice not found' });
       }
 
+      const itemsProvided = Array.isArray(items);
+      const manualTotalProvided = manualTotal !== undefined && manualTotal !== null && String(manualTotal).trim() !== '';
+
       // -- INVOICE EDIT OVERPAYMENT GUARD: Prevent received > amount ----------
-      if (received !== undefined && amount !== undefined && Number(received) > Number(amount)) {
-        return res.status(400).json({
-          success: false,
-          message: "Received payment cannot be greater than total invoice amount.",
-        });
-      }
-      if (received !== undefined && amount === undefined && Number(received) > Number(existing.amount)) {
-        return res.status(400).json({
-          success: false,
-          message: "Received payment cannot be greater than total invoice amount.",
-        });
+      if (!itemsProvided && !manualTotalProvided) {
+        if (received !== undefined && amount !== undefined && Number(received) > Number(amount)) {
+          return res.status(400).json({
+            success: false,
+            message: "Received payment cannot be greater than total invoice amount.",
+          });
+        }
+        if (received !== undefined && amount === undefined && Number(received) > Number(existing.amount)) {
+          return res.status(400).json({
+            success: false,
+            message: "Received payment cannot be greater than total invoice amount.",
+          });
+        }
       }
 
       const updateData: any = {};
@@ -865,7 +1188,7 @@ const invoiceController = {
         else updateData.status = existing.status;
       }
 
-      if (Object.keys(updateData).length === 0) {
+      if (Object.keys(updateData).length === 0 && !itemsProvided && !manualTotalProvided) {
         return res.status(400).json({
           success: false,
           error: 'No updatable fields provided.',
@@ -894,15 +1217,123 @@ const invoiceController = {
         docType,
       });
       const paymentIsBankBased = paymentMethodValue === PaymentMethod.cheque || paymentMethodValue === PaymentMethod.bank_transfer;
+      const actorName = (req as any).user?.username || existing.salesPerson?.name || 'System';
 
       // Use bounded transaction timeout (maxWait: 10s, timeout: 20s) and retry transient P2034 write conflicts.
-      // Batched with Promise.all and avoids redundant full-table ledger scans inside the write lock.
       const mutationResult = await withTransactionRetry(
         async (tx) => {
+          const finalUpdateData: any = { ...updateData };
+
+          // 1. Itemized line-item & van stock delta reconciliation
+          if (itemsProvided) {
+            const oldMap = aggregateQuantitiesByProduct(existing.items || []);
+
+            if (items.length > 0) {
+              const { normalizedItems, calculatedSubtotal } = await buildNormalizedInvoiceItems(tx, items);
+              const newMap = aggregateQuantitiesByProduct(normalizedItems);
+
+              const allProductIds = new Set<number>([...oldMap.keys(), ...newMap.keys()]);
+              const deltas: InvoiceStockDeltaItem[] = [];
+              for (const pid of allProductIds) {
+                const oldEntry = oldMap.get(pid);
+                const newEntry = newMap.get(pid);
+                const oldQty = oldEntry?.quantity ?? 0;
+                const newQty = newEntry?.quantity ?? 0;
+                const deltaQty = Math.round((newQty - oldQty) * 10000) / 10000;
+                if (Math.abs(deltaQty) >= 0.0001) {
+                  deltas.push({
+                    productId: pid,
+                    deltaQty,
+                    unitPrice: newEntry?.unitPrice ?? oldEntry?.unitPrice ?? 0,
+                    productName: newEntry?.productName ?? oldEntry?.productName ?? `Product #${pid}`,
+                  });
+                }
+              }
+
+              if (deltas.length > 0) {
+                const syncRes = await syncInvoiceVanStockDelta(tx, {
+                  vehicleId: vehicleId || existing.vehicleId || 'VAN-01',
+                  invoiceNo: finalUpdateData.documentNo || existing.documentNo,
+                  storeName: existing.store?.name,
+                  performedBy: actorName,
+                  invoiceDate: finalUpdateData.date || existing.date,
+                  reason: 'invoice item edit',
+                  deltas,
+                });
+                finalUpdateData.vehicleId = syncRes.vehicleId;
+                finalUpdateData.manifestId = syncRes.manifestId || existing.manifestId;
+              } else {
+                finalUpdateData.vehicleId = vehicleId || existing.vehicleId || 'VAN-01';
+              }
+
+              await tx.invoiceItem.deleteMany({ where: { invoiceId: id } });
+              await tx.invoiceItem.createMany({
+                data: normalizedItems.map((item) => ({
+                  ...item,
+                  invoiceId: id,
+                })),
+              });
+
+              const resolvedFinalAmount = manualTotalProvided
+                ? toMoneyNumber(manualTotal)
+                : isManualTotal === true && amountProvided
+                  ? amountDecimal
+                  : calculatedSubtotal;
+              const roundingAdj = toMoneyNumber(resolvedFinalAmount - calculatedSubtotal);
+
+              finalUpdateData.hasLineItems = true;
+              finalUpdateData.calculatedSubtotal = calculatedSubtotal;
+              finalUpdateData.isManualTotal = manualTotalProvided || Boolean(isManualTotal) || Math.abs(roundingAdj) > 0.001;
+              finalUpdateData.roundingAdjustment = roundingAdj;
+              finalUpdateData.amount = resolvedFinalAmount;
+              finalUpdateData.balanceDue = computeBalanceDue(resolvedFinalAmount, receivedDecimal);
+            } else if (existing.hasLineItems) {
+              // All line items removed: restore all previously deducted quantities back to van
+              const deltas: InvoiceStockDeltaItem[] = Array.from(oldMap.entries()).map(([pid, info]) => ({
+                productId: pid,
+                deltaQty: -info.quantity,
+                unitPrice: info.unitPrice,
+                productName: info.productName,
+              }));
+              if (deltas.length > 0) {
+                await syncInvoiceVanStockDelta(tx, {
+                  vehicleId: vehicleId || existing.vehicleId || 'VAN-01',
+                  invoiceNo: finalUpdateData.documentNo || existing.documentNo,
+                  storeName: existing.store?.name,
+                  performedBy: actorName,
+                  invoiceDate: finalUpdateData.date || existing.date,
+                  reason: 'converted to lump-sum invoice',
+                  deltas,
+                });
+              }
+              await tx.invoiceItem.deleteMany({ where: { invoiceId: id } });
+              finalUpdateData.hasLineItems = false;
+              finalUpdateData.calculatedSubtotal = null;
+              finalUpdateData.isManualTotal = false;
+              finalUpdateData.roundingAdjustment = 0;
+            }
+          } else if (manualTotalProvided && existing.hasLineItems) {
+            const resolvedFinalAmount = toMoneyNumber(manualTotal);
+            const baseSub = toMoneyNumber(existing.calculatedSubtotal ?? existing.amount);
+            const roundingAdj = toMoneyNumber(resolvedFinalAmount - baseSub);
+            finalUpdateData.amount = resolvedFinalAmount;
+            finalUpdateData.isManualTotal = true;
+            finalUpdateData.roundingAdjustment = roundingAdj;
+            finalUpdateData.balanceDue = computeBalanceDue(resolvedFinalAmount, receivedDecimal);
+          }
+
+          if (finalUpdateData.amount !== undefined && receivedDecimal > toMoneyNumber(finalUpdateData.amount) + 0.001) {
+            throw new AppError('Received payment cannot be greater than total invoice amount.', 400);
+          }
+
+          if (status === undefined && finalUpdateData.balanceDue !== undefined) {
+            finalUpdateData.status = finalUpdateData.balanceDue <= 0 ? 'paid' : 'pending';
+          }
+
           const writeOps: Promise<any>[] = [
             tx.invoice.update({
               where: { id },
-              data: updateData,
+              data: finalUpdateData,
             }),
           ];
 
@@ -931,6 +1362,7 @@ const invoiceController = {
               include: {
                 store: { select: { id: true, name: true } },
                 salesPerson: { select: { id: true, name: true } },
+                items: { orderBy: { createdAt: 'asc' } },
                 payments: {
                   orderBy: { date: 'desc' },
                   select: { id: true, date: true, amountPaid: true, description: true, paymentMethod: true, chequeNo: true, bankName: true, branchName: true },
@@ -946,7 +1378,10 @@ const invoiceController = {
       );
 
       res.json({ success: true, data: mutationResult });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message });
+      }
       console.error('Error updating invoice:', error);
       next(error);
     }
@@ -954,21 +1389,55 @@ const invoiceController = {
 
   /**
    * DELETE /api/invoices/:id
-   * Soft-delete or hard-delete an invoice.
+   * Permanently deletes an invoice and, if itemized, atomically restores
+   * all deducted van stock quantities back to the vehicle with audit logging.
    */
   async delete(req, res, next) {
     try {
       const { id } = req.params;
+      const actorName = (req as any).user?.username || 'System';
 
       const deletionResult = await withTransactionRetry(
         async (tx) => {
           const invoice = await tx.invoice.findUnique({
             where: { id },
-            select: { id: true, storeId: true },
+            select: {
+              id: true,
+              documentNo: true,
+              date: true,
+              storeId: true,
+              hasLineItems: true,
+              vehicleId: true,
+              store: { select: { name: true } },
+              items: true,
+            },
           });
 
           if (!invoice) {
             return null;
+          }
+
+          // Restore van stock for itemized invoices before cascade-deleting items
+          if (invoice.hasLineItems && invoice.items && invoice.items.length > 0) {
+            const oldMap = aggregateQuantitiesByProduct(invoice.items);
+            const deltas: InvoiceStockDeltaItem[] = Array.from(oldMap.entries()).map(([pid, info]) => ({
+              productId: pid,
+              deltaQty: -info.quantity,
+              unitPrice: info.unitPrice,
+              productName: info.productName,
+            }));
+
+            if (deltas.length > 0) {
+              await syncInvoiceVanStockDelta(tx, {
+                vehicleId: invoice.vehicleId || 'VAN-01',
+                invoiceNo: invoice.documentNo,
+                storeName: invoice.store?.name,
+                performedBy: actorName,
+                invoiceDate: invoice.date,
+                reason: 'invoice deleted',
+                deltas,
+              });
+            }
           }
 
           await tx.invoice.delete({ where: { id } });

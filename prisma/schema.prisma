@@ -133,6 +133,14 @@ model Invoice {
   bankName      String?                           // Bank name for cheque payments
   branchName    String?                           // Branch name for cheque payments
 
+  // Itemized Van-Stock & Manual Bill Override Fields (non-destructive)
+  hasLineItems       Boolean         @default(false)
+  calculatedSubtotal Decimal?        @db.Decimal(14, 2)
+  isManualTotal      Boolean         @default(false)
+  roundingAdjustment Decimal         @default(0) @db.Decimal(14, 2)
+  vehicleId          String?
+  manifestId         String?
+
   // Foreign Keys
   storeId         String
   salesPersonId   String
@@ -141,6 +149,7 @@ model Invoice {
   store           Store           @relation(fields: [storeId], references: [id])
   salesPerson     SalesPerson     @relation(fields: [salesPersonId], references: [id])
   payments        Payment[]
+  items           InvoiceItem[]
 
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
@@ -148,10 +157,38 @@ model Invoice {
   @@index([documentNo])
   @@index([storeId])
   @@index([storeId, status, balanceDue])
+  @@index([status, balanceDue])
   @@index([salesPersonId])
   @@index([date])
   @@index([status])
   @@map("invoices")
+}
+
+// ── INVOICE LINE ITEM MODEL ──────────────────────────────────
+// Stores itemized products sold against an Invoice with van stock deduction tracking
+
+model InvoiceItem {
+  id              String   @id @default(uuid())
+  invoiceId       String
+  productId       Int
+  sku             String   @default("")
+  productName     String
+  unit            String   @default("Unit")
+  quantity        Float    @default(0)
+  unitPrice       Decimal  @db.Decimal(14, 2)
+  discountPercent Float    @default(0)
+  lineTotal       Decimal  @db.Decimal(14, 2)
+  deductedFromVan Boolean  @default(true)
+
+  invoice         Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  product         Product  @relation(fields: [productId], references: [id])
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([invoiceId])
+  @@index([productId])
+  @@map("invoice_items")
 }
 
 // ── PAYMENT / RECEIPT MODEL ──────────────────────────────────
@@ -256,6 +293,7 @@ model Product {
   stockItems             StockItem[]
   movementItems          StockMovement[]
   damagedRecords         DamagedGoodsRecord[]
+  invoiceItems           InvoiceItem[]
 
   @@map("products")
 }

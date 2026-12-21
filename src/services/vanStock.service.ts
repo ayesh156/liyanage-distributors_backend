@@ -108,7 +108,7 @@ export const VanStockService = {
     const todayEnd = new Date();
     todayEnd.setHours(23, 59, 59, 999);
 
-    const [vanStockItems, mainStoreItems, allProducts, recentMovements, todayManifest] = await Promise.all([
+    const [vanStockItems, mainStoreItems, allProducts, recentMovements, todayManifest, activeVehicles] = await Promise.all([
       prisma.stockItem.findMany({
         where: {
           locationId: vehicle.locationId,
@@ -140,6 +140,13 @@ export const VanStockService = {
           manifestDate: { gte: todayStart, lte: todayEnd },
         },
         orderBy: [{ manifestRevision: 'desc' }, { createdAt: 'desc' }],
+      }),
+      prisma.inventoryLocation.findMany({
+        where: {
+          type: 'VEHICLE',
+          isActive: true,
+        },
+        orderBy: { vehicleId: 'asc' },
       }),
     ]);
 
@@ -261,6 +268,13 @@ export const VanStockService = {
 
     return {
       vehicle,
+      vehicles: activeVehicles.map((v) => ({
+        id: v.id,
+        vehicleId: v.vehicleId || 'VAN-01',
+        name: v.name,
+        vehicleNumber: v.vehicleNumber || '',
+        driverName: v.driverName || '',
+      })),
       vanStock: items,
       replenishmentPlanner,
       movements: recentMovements.map((m) => {
@@ -2466,5 +2480,280 @@ export const VanStockService = {
     return { success: true, message: `Weekly verification reset for ${vehicleId}` };
   },
 };
+
+export interface InvoiceStockDeltaItem {
+  productId: number;
+  deltaQty: number; // > 0 deducts from van, < 0 restores back to van
+  unitPrice?: number;
+  productName?: string;
+}
+
+/**
+ * Atomically reconciles van stock deltas for itemized invoice creation, edits, and deletions
+ * inside an active Prisma transaction (`tx`).
+ * - Validates sufficient on-hand van stock before deducting (`deltaQty > 0`).
+ * - Restores stock back to the van when quantities are reduced or an invoice is deleted (`deltaQty < 0`).
+ * - Ensures the target day's DailyVanManifest exists (idempotent P2002 guard) and refreshes its totals.
+ * - Writes StockMovement audit entries referencing the invoice documentNo and store name.
+ */
+export async function syncInvoiceVanStockDelta(
+  tx: any,
+  params: {
+    vehicleId?: string | null;
+    invoiceNo: string;
+    storeName?: string | null;
+    performedBy?: string | null;
+    invoiceDate?: Date;
+    reason?: string;
+    deltas: InvoiceStockDeltaItem[];
+  },
+): Promise<{ manifestId: string; manifestNo: string; vehicleId: string }> {
+  const vehicleId = params.vehicleId || 'VAN-01';
+  await ensureDefaultLocations(tx);
+  const vehicle = await resolveVehicleContext(vehicleId, tx);
+
+  const targetDate = params.invoiceDate ? new Date(params.invoiceDate) : new Date();
+  const dayStart = new Date(targetDate);
+  dayStart.setHours(0, 0, 0, 0);
+  const dayEnd = new Date(targetDate);
+  dayEnd.setHours(23, 59, 59, 999);
+
+  // 1. Find or idempotently create today's DailyVanManifest
+  let manifest = await tx.dailyVanManifest.findFirst({
+    where: {
+      vehicleId,
+      manifestDate: { gte: dayStart, lte: dayEnd },
+    },
+    orderBy: [{ manifestRevision: 'desc' }, { createdAt: 'desc' }],
+  });
+
+  if (!manifest) {
+    const manifestNo = generateManifestNo(targetDate, 1);
+    try {
+      manifest = await tx.dailyVanManifest.create({
+        data: {
+          manifestNo,
+          manifestDate: targetDate,
+          vehicleId,
+          vehicleNumber: vehicle.vehicleNumber,
+          driverName: vehicle.driverName,
+          routeId: vehicle.routeId,
+          routeName: vehicle.routeName,
+          salesPersonId: vehicle.salesPersonId,
+          repName: vehicle.repName,
+          repPhone: vehicle.repPhone,
+          status: 'DRAFT',
+          manifestRevision: 1,
+          uncheckedCount: 0,
+          totalUnits: 0,
+          totalValue: 0,
+          morningCheckedItems: [],
+          eveningCheckedItems: [],
+          itemsSnapshot: [],
+        },
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        manifest =
+          (await tx.dailyVanManifest.findUnique({ where: { manifestNo } })) ||
+          (await tx.dailyVanManifest.findFirst({
+            where: { vehicleId, manifestDate: { gte: dayStart, lte: dayEnd } },
+            orderBy: [{ manifestRevision: 'desc' }, { createdAt: 'desc' }],
+          }));
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const actor = params.performedBy || vehicle.repName || 'System';
+  const shopLabel = params.storeName || 'Retail Shop';
+
+  // 2. Apply each non-zero product delta
+  for (const delta of params.deltas) {
+    if (!delta || Math.abs(delta.deltaQty) < 0.0001) continue;
+
+    const vanItem = await tx.stockItem.findUnique({
+      where: {
+        locationId_productId: {
+          locationId: vehicle.locationId,
+          productId: delta.productId,
+        },
+      },
+      include: { product: true },
+    });
+
+    if (delta.deltaQty > 0) {
+      const available = vanItem && vanItem.isActive ? vanItem.quantity : 0;
+      if (!vanItem || !vanItem.isActive || available < delta.deltaQty) {
+        const label = delta.productName || vanItem?.productName || `Product #${delta.productId}`;
+        throw new AppError(
+          `Insufficient van stock for ${label}. Available on ${vehicleId}: ${available}, requested: ${delta.deltaQty}.`,
+          400,
+        );
+      }
+
+      const prevQty = vanItem.quantity;
+      const newQty = Math.round((prevQty - delta.deltaQty) * 10000) / 10000;
+
+      await tx.stockItem.update({
+        where: { id: vanItem.id },
+        data: {
+          quantity: newQty,
+          lastUpdatedBy: actor,
+        },
+      });
+
+      const netPrice =
+        delta.unitPrice !== undefined && Number.isFinite(delta.unitPrice)
+          ? delta.unitPrice
+          : calcNetUnitPrice(vanItem.basePrice, vanItem.companyDiscountPercent);
+
+      await tx.stockMovement.create({
+        data: {
+          movementType: 'VEHICLE_SALES_OUTBOUND',
+          sourceLocation: vehicle.locationId,
+          targetLocation: shopLabel,
+          productId: delta.productId,
+          productName: vanItem.productName,
+          quantity: delta.deltaQty,
+          unitPrice: netPrice,
+          previousQty: prevQty,
+          newQty,
+          reference: params.invoiceNo,
+          manifestNo: manifest?.manifestNo || '',
+          performedBy: actor,
+          notes: `Itemized invoice ${params.invoiceNo} to ${shopLabel}`,
+        },
+      });
+    } else {
+      // Negative deltaQty => restore stock back to van
+      const restoreQty = Math.round(Math.abs(delta.deltaQty) * 10000) / 10000;
+      let prevQty = 0;
+      let newQty = restoreQty;
+      let resolvedName = delta.productName || `Product #${delta.productId}`;
+      let netPrice = delta.unitPrice ?? 0;
+
+      if (vanItem) {
+        prevQty = vanItem.isActive ? vanItem.quantity : 0;
+        newQty = Math.round((prevQty + restoreQty) * 10000) / 10000;
+        resolvedName = vanItem.productName;
+        if (!netPrice) {
+          netPrice = calcNetUnitPrice(vanItem.basePrice, vanItem.companyDiscountPercent);
+        }
+
+        await tx.stockItem.update({
+          where: { id: vanItem.id },
+          data: {
+            quantity: newQty,
+            isActive: true,
+            lastUpdatedBy: actor,
+          },
+        });
+      } else {
+        const product = await tx.product.findUnique({ where: { id: delta.productId } });
+        if (product) {
+          resolvedName = product.name;
+          if (!netPrice) {
+            netPrice = calcNetUnitPrice(product.basePrice, product.companyDiscountPercent);
+          }
+          await tx.stockItem.create({
+            data: {
+              locationId: vehicle.locationId,
+              locationType: 'VEHICLE',
+              vehicleId,
+              productId: product.id,
+              productName: product.name,
+              sku: product.sku,
+              unit: product.unit,
+              quantity: restoreQty,
+              basePrice: product.basePrice,
+              companyDiscountPercent: product.companyDiscountPercent,
+              targetCapacity: product.targetCapacity,
+              status: 'APPROVED',
+              lastUpdatedBy: actor,
+              isActive: true,
+            },
+          });
+        }
+      }
+
+      await tx.stockMovement.create({
+        data: {
+          movementType: 'VEHICLE_SALES_OUTBOUND',
+          sourceLocation: shopLabel,
+          targetLocation: vehicle.locationId,
+          productId: delta.productId,
+          productName: resolvedName,
+          quantity: restoreQty,
+          unitPrice: netPrice,
+          previousQty: prevQty,
+          newQty,
+          reference: params.invoiceNo,
+          manifestNo: manifest?.manifestNo || '',
+          performedBy: actor,
+          notes: `Stock restored to ${vehicleId} (${params.reason || 'invoice edit/void'}) for ${params.invoiceNo}`,
+        },
+      });
+    }
+  }
+
+  // 3. Refresh DailyVanManifest live totals & itemsSnapshot
+  if (manifest) {
+    const currentVanItems = await tx.stockItem.findMany({
+      where: { locationId: vehicle.locationId, isActive: true },
+      include: { product: true },
+      orderBy: { productName: 'asc' },
+    });
+
+    let totalUnits = 0;
+    let totalValue = 0;
+    const existingSnapMap = new Map<number, any>();
+    if (Array.isArray(manifest.itemsSnapshot)) {
+      (manifest.itemsSnapshot as any[]).forEach((s) => {
+        if (s?.productId) existingSnapMap.set(Number(s.productId), s);
+      });
+    }
+
+    const updatedSnapshot = currentVanItems.map((item: any) => {
+      const net = calcNetUnitPrice(item.basePrice, item.companyDiscountPercent);
+      const val = Math.round(net * item.quantity * 100) / 100;
+      totalUnits += item.quantity;
+      totalValue += val;
+      const prevSnap = existingSnapMap.get(item.productId);
+      return {
+        ...(prevSnap || {}),
+        id: item.id,
+        productId: item.productId,
+        productName: item.productName,
+        sku: item.sku || item.product?.sku || '',
+        unit: item.unit || item.product?.unit || 'Unit',
+        quantity: prevSnap?.dispatchedQty ?? item.dispatchedQty ?? item.quantity,
+        dispatchedQty: prevSnap?.dispatchedQty ?? item.dispatchedQty ?? item.quantity,
+        onHandQuantity: item.quantity,
+        basePrice: item.basePrice,
+        discountPercent: item.companyDiscountPercent,
+        netUnitPrice: net,
+        totalValue: val,
+        status: item.status,
+      };
+    });
+
+    await tx.dailyVanManifest.update({
+      where: { id: manifest.id },
+      data: {
+        totalUnits,
+        totalValue: Math.round(totalValue * 100) / 100,
+        itemsSnapshot: updatedSnapshot as any,
+      },
+    });
+  }
+
+  return {
+    manifestId: manifest?.id || '',
+    manifestNo: manifest?.manifestNo || '',
+    vehicleId: vehicle.vehicleId,
+  };
+}
 
 export default VanStockService;
