@@ -24,6 +24,8 @@ app.set('trust proxy', 1);
 
 // -- BULLETPROOF CORS CONFIGURATION ---------------------------
 const allowedOrigins = [
+  'https://lodd.nebulainfinite.com',
+  'https://api-lodd.nebulainfinite.com',
   'https://lhdd.ecosystemlk.app',
   'https://api.lhdd.ecosystemlk.app',
   'http://localhost:5173',
@@ -45,7 +47,7 @@ app.use(cors({
     }
 
     // 2. Fallback without throwing new Error() to prevent OLS worker crash
-    return callback(null, 'https://lhdd.ecosystemlk.app');
+    return callback(null, 'https://lodd.nebulainfinite.com');
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
