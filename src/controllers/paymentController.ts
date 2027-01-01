@@ -1,5 +1,11 @@
 import prisma from '../lib/prisma.ts';
 import { PaymentMethod } from '@prisma/client';
+import { AppError } from '../utils/appError.ts';
+import {
+  recalculateInvoiceTotals,
+  toMoneyNumber,
+  computeBalanceDue,
+} from '../services/ledger.service.ts';
 
 interface PaymentPayload {
   paymentSelector?: unknown;
@@ -44,96 +50,6 @@ function resolvePaymentMethodValue(payload: PaymentPayload = {}) {
     default:
       return PaymentMethod.cash;
   }
-}
-
-function toMoneyNumber(value) {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return 0;
-  return parseFloat(numeric.toFixed(2));
-}
-
-function computeBalanceDue(amount, received) {
-  const computedBalanceDue = parseFloat((Number(amount) - Number(received)).toFixed(2));
-  return Math.max(0, Number.isFinite(computedBalanceDue) ? computedBalanceDue : 0);
-}
-
-let storeOutstandingBalanceColumnExists;
-
-async function hasStoreOutstandingBalanceColumn(tx) {
-  if (storeOutstandingBalanceColumnExists !== undefined) {
-    return storeOutstandingBalanceColumnExists;
-  }
-
-  const rows = await tx.$queryRaw`
-    SELECT COLUMN_NAME
-    FROM INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = DATABASE()
-      AND TABLE_NAME = 'stores'
-      AND COLUMN_NAME = 'outstandingBalance'
-    LIMIT 1
-  `;
-
-  storeOutstandingBalanceColumnExists = Array.isArray(rows) && rows.length > 0;
-  return storeOutstandingBalanceColumnExists;
-}
-
-async function recomputeStoreOutstandingBalance(tx, storeId) {
-  if (!storeId) return 0;
-
-  const aggregate = await tx.invoice.aggregate({
-    where: {
-      storeId,
-      status: { not: 'cancelled' },
-      balanceDue: { gt: 0 },
-    },
-    _sum: { balanceDue: true },
-  });
-
-  const outstandingBalance = toMoneyNumber(aggregate?._sum?.balanceDue);
-  const hasOutstandingColumn = await hasStoreOutstandingBalanceColumn(tx);
-
-  if (hasOutstandingColumn) {
-    await tx.$executeRaw`
-      UPDATE stores
-      SET outstandingBalance = ${outstandingBalance.toFixed(2)}
-      WHERE id = ${storeId}
-    `;
-  }
-
-  return outstandingBalance;
-}
-
-async function compileLedgerAggregates(tx) {
-  await Promise.all([
-    tx.invoice.aggregate({
-      where: { status: { not: 'cancelled' } },
-      _sum: {
-        amount: true,
-        received: true,
-        balanceDue: true,
-      },
-      _count: { _all: true },
-    }),
-    tx.invoice.groupBy({
-      by: ['status'],
-      _count: { _all: true },
-    }),
-    tx.invoice.groupBy({
-      by: ['storeId'],
-      where: {
-        status: { not: 'cancelled' },
-        balanceDue: { gt: 0 },
-      },
-      _sum: { balanceDue: true },
-    }),
-  ]);
-}
-
-function sumPaymentAmounts(paymentRows = []) {
-  return paymentRows.reduce(
-    (sum, paymentRecord) => parseFloat((Number(sum) + Number(paymentRecord.amountPaid || 0)).toFixed(2)),
-    0,
-  );
 }
 
 /**
@@ -349,22 +265,45 @@ const paymentController = {
         }
 
         if (!invoice) {
-          throw new Error(`Invoice ${invoiceId} not found`);
+          throw new AppError(`Invoice ${invoiceId} not found`, 404);
         }
 
         const invoiceAmount = toMoneyNumber(invoice.amount);
-        const currentBalance = toMoneyNumber(invoice.balanceDue);
-        // 2. Validate: prevent over-collection beyond balance due
-        if (payAmount > currentBalance) {
-          throw new Error(
-            `Payment amount exceeds the outstanding invoice balance.`
+        const livePaymentAgg = await tx.payment.aggregate({
+          where: { invoiceId: invoice.id },
+          _sum: { amountPaid: true },
+        });
+        const liveReceived = toMoneyNumber(livePaymentAgg?._sum?.amountPaid ?? 0);
+        const liveBalance = computeBalanceDue(invoiceAmount, liveReceived);
+
+        // 2. Validate: prevent over-collection beyond live remaining balance
+        if (payAmount > liveBalance + 0.005) {
+          throw new AppError(
+            `Payment amount (${payAmount.toFixed(2)}) exceeds outstanding balance (${liveBalance.toFixed(2)}).`,
+            400,
           );
         }
 
-        // 3. INSERT the Payment record
-        //    Use the resolved invoice.id (UUID) as the FK, NOT the raw
-        //    invoiceId (which may be a documentNo string from fallback).
-        //    Bank fields are OPTIONAL - payment method is authoritative from UI state.
+        // 3. Enforce 5-second duplicate-submission guard (409 Conflict)
+        const fiveSecondsAgo = new Date(Date.now() - 5000);
+        const recentDuplicate = await tx.payment.findFirst({
+          where: {
+            invoiceId: invoice.id,
+            amountPaid: payAmount,
+            paymentMethod: normalizedPaymentMethod,
+            createdAt: { gte: fiveSecondsAgo },
+          },
+          select: { id: true },
+        });
+
+        if (recentDuplicate) {
+          throw new AppError(
+            'Duplicate payment submission detected. Please wait a moment before retrying.',
+            409,
+          );
+        }
+
+        // 4. INSERT the Payment record
         const payment = await tx.payment.create({
           data: {
             invoiceId: invoice.id,
@@ -378,34 +317,8 @@ const paymentController = {
           },
         });
 
-        const matchingPayments = await tx.payment.findMany({
-          where: { invoiceId: invoice.id },
-          select: { amountPaid: true },
-        });
-
-        const newReceived = toMoneyNumber(sumPaymentAmounts(matchingPayments));
-        const newBalanceDue = computeBalanceDue(invoiceAmount, newReceived);
-        const finalStatus = newBalanceDue <= 0 ? 'paid' : (newReceived > 0 ? 'pending' : invoice.status);
-
-        const refreshedInvoice = await tx.invoice.update({
-          where: { id: invoice.id },
-          data: {
-            received: newReceived,
-            balanceDue: newBalanceDue,
-            status: finalStatus,
-          },
-          select: {
-            id: true,
-            documentNo: true,
-            amount: true,
-            received: true,
-            balanceDue: true,
-            status: true,
-          },
-        });
-
-        await recomputeStoreOutstandingBalance(tx, invoice.storeId);
-        await compileLedgerAggregates(tx);
+        // 5. Atomically recalculate invoice totals from SUM(payments.amountPaid)
+        const refreshedInvoice = await recalculateInvoiceTotals(tx, invoice.id);
 
         return { payment, invoice: refreshedInvoice };
       });
@@ -432,12 +345,14 @@ const paymentController = {
     } catch (error) {
       console.error('Error collecting payment:', error);
 
-      // Handle known business rule violations with proper status codes
-      if (error.message.includes('exceeds outstanding balance')) {
-        return res.status(400).json({ success: false, error: error.message });
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message, message: error.message });
+      }
+      if (error.message.includes('exceeds outstanding balance') || error.message.includes('exceeds the outstanding')) {
+        return res.status(400).json({ success: false, error: error.message, message: error.message });
       }
       if (error.message.includes('not found')) {
-        return res.status(404).json({ success: false, error: error.message });
+        return res.status(404).json({ success: false, error: error.message, message: error.message });
       }
 
       res.status(500).json({ success: false, error: error.message });
@@ -512,14 +427,39 @@ const paymentController = {
           });
 
           if (!invoice) {
-            throw new Error(`Invoice ${p.invoiceId} not found - rolling back all payments`);
+            throw new AppError(`Invoice ${p.invoiceId} not found - rolling back all payments`, 404);
           }
 
           const invoiceAmount = toMoneyNumber(invoice.amount);
-          const currentBalance = toMoneyNumber(invoice.balanceDue);
-          if (payAmount > currentBalance) {
-            throw new Error(
-              `Payment ${payAmount} exceeds balance ${currentBalance} for invoice ${invoice.documentNo}. Rolling back.`
+          const livePaymentAgg = await tx.payment.aggregate({
+            where: { invoiceId: invoice.id },
+            _sum: { amountPaid: true },
+          });
+          const liveReceived = toMoneyNumber(livePaymentAgg?._sum?.amountPaid ?? 0);
+          const liveBalance = computeBalanceDue(invoiceAmount, liveReceived);
+
+          if (payAmount > liveBalance + 0.005) {
+            throw new AppError(
+              `Payment ${payAmount.toFixed(2)} exceeds balance ${liveBalance.toFixed(2)} for invoice ${invoice.documentNo}. Rolling back.`,
+              400,
+            );
+          }
+
+          const fiveSecondsAgo = new Date(Date.now() - 5000);
+          const recentDuplicate = await tx.payment.findFirst({
+            where: {
+              invoiceId: invoice.id,
+              amountPaid: payAmount,
+              paymentMethod: normalizedPaymentMethod,
+              createdAt: { gte: fiveSecondsAgo },
+            },
+            select: { id: true },
+          });
+
+          if (recentDuplicate) {
+            throw new AppError(
+              `Duplicate payment submission detected for invoice ${invoice.documentNo}. Rolling back.`,
+              409,
             );
           }
 
@@ -537,20 +477,7 @@ const paymentController = {
             },
           });
 
-          const matchingPayments = await tx.payment.findMany({
-            where: { invoiceId: p.invoiceId },
-            select: { amountPaid: true },
-          });
-
-          const newReceived = toMoneyNumber(sumPaymentAmounts(matchingPayments));
-          const newBalanceDue = computeBalanceDue(invoiceAmount, newReceived);
-          const newStatus = newBalanceDue <= 0 ? 'paid' : (newReceived > 0 ? 'pending' : invoice.status);
-
-          const updatedInvoice = await tx.invoice.update({
-            where: { id: p.invoiceId },
-            data: { received: newReceived, balanceDue: newBalanceDue, status: newStatus },
-            select: { id: true, documentNo: true, amount: true, received: true, balanceDue: true, status: true },
-          });
+          const updatedInvoice = await recalculateInvoiceTotals(tx, invoice.id);
 
           processed.push({ payment, invoice: updatedInvoice });
         }
@@ -566,6 +493,9 @@ const paymentController = {
     } catch (error) {
       console.error('Error in bulk collect:', error);
 
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message, message: error.message });
+      }
       if (error.message.includes('not found - rolling back')) {
         return res.status(404).json({ success: false, error: error.message });
       }
@@ -594,44 +524,12 @@ const paymentController = {
         });
 
         if (!payment) {
-          throw new Error('Payment not found');
+          throw new AppError('Payment not found', 404);
         }
 
-        // Find and update the invoice
-        const invoice = await tx.invoice.findUnique({
-          where: { id: payment.invoiceId },
-          select: { id: true, documentNo: true, received: true, balanceDue: true, amount: true, status: true },
-        });
-
-        if (!invoice) {
-          throw new Error('Associated invoice not found');
-        }
-
-        const invoiceAmount = toMoneyNumber(invoice.amount);
-        const reversedReceived = toMoneyNumber(Number(invoice.received) - Number(payment.amountPaid));
-        const reversedBalance = computeBalanceDue(invoiceAmount, reversedReceived);
-
-        // Determine status after reversal
-        let reversedStatus = invoice.status;
-        if (reversedBalance > 0 && reversedStatus === 'paid') {
-          reversedStatus = 'pending';
-        } else if (reversedBalance <= 0) {
-          reversedStatus = 'paid';
-        }
-
-        // Update invoice
-        const updatedInvoice = await tx.invoice.update({
-          where: { id: payment.invoiceId },
-          data: {
-            received: reversedReceived,
-            balanceDue: reversedBalance,
-            status: reversedStatus,
-          },
-          select: { id: true, documentNo: true, amount: true, received: true, balanceDue: true, status: true },
-        });
-
-        // Delete the payment record
+        // Delete the payment record first, then recalculate invoice totals from remaining payments
         await tx.payment.delete({ where: { id: payment.id } });
+        const updatedInvoice = await recalculateInvoiceTotals(tx, payment.invoiceId);
 
         return { payment: { id: payment.id, amountPaid: payment.amountPaid }, invoice: updatedInvoice };
       });
@@ -644,6 +542,9 @@ const paymentController = {
     } catch (error) {
       console.error('Error reversing payment:', error);
 
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message, message: error.message });
+      }
       if (error.message === 'Payment not found') {
         return res.status(404).json({ success: false, error: error.message });
       }

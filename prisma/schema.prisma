@@ -387,9 +387,9 @@ model DailyVanManifest {
   uncheckedCount     Int       @default(0)
   totalUnits         Float     @default(0)
   totalValue         Float     @default(0)
-  morningCheckedItems Json?
-  eveningCheckedItems Json?
-  itemsSnapshot      Json?
+  morningCheckedItems String?   @db.LongText // Stored as LongText string for MariaDB compatibility; JSON parsed at application level
+  eveningCheckedItems String?   @db.LongText // Stored as LongText string for MariaDB compatibility; JSON parsed at application level
+  itemsSnapshot       String?   @db.LongText // Stored as LongText string for MariaDB compatibility; JSON parsed at application level
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
