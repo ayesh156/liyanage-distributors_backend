@@ -1,6 +1,7 @@
 import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { PaymentMethod } from '@prisma/client';
 import { syncInvoiceVanStockDelta, type InvoiceStockDeltaItem } from '../services/vanStock.service.ts';
+import { recalculateInvoiceTotals } from '../services/ledger.service.ts';
 import { AppError } from '../utils/appError.ts';
 
 interface PaymentPayload {
@@ -1018,7 +1019,7 @@ const invoiceController = {
             });
           }
 
-          await recomputeStoreOutstandingBalance(tx, storeId);
+          await recalculateInvoiceTotals(tx, created.id);
 
           return created;
         },
@@ -1037,8 +1038,9 @@ const invoiceController = {
 
   /**
    * PUT /api/invoices/:id
-   * Update invoice fields. For sensitive financial fields (amount, received),
-   * updates are propagated through payment collection instead.
+   * Update invoice metadata, amount, or line items.
+   * NEVER overwrites `invoices.received` directly and NEVER auto-inserts
+   * phantom payment rows; always delegates totals to `recalculateInvoiceTotals(tx, id)`.
    */
   async update(req, res, next) {
     try {
@@ -1051,16 +1053,9 @@ const invoiceController = {
         status,
         date,
         amount,
-        received,
         docType,
         paymentMode,
         paymentMethod,
-        paymentSelector,
-        bankSlip,
-        receivedAmount,
-        amountPaid,
-        paymentAmount,
-        paymentDescription,
         documentNo,
         docNo,
         items,
@@ -1083,22 +1078,6 @@ const invoiceController = {
 
       const itemsProvided = Array.isArray(items);
       const manualTotalProvided = manualTotal !== undefined && manualTotal !== null && String(manualTotal).trim() !== '';
-
-      // -- INVOICE EDIT OVERPAYMENT GUARD: Prevent received > amount ----------
-      if (!itemsProvided && !manualTotalProvided) {
-        if (received !== undefined && amount !== undefined && Number(received) > Number(amount)) {
-          return res.status(400).json({
-            success: false,
-            message: "Received payment cannot be greater than total invoice amount.",
-          });
-        }
-        if (received !== undefined && amount === undefined && Number(received) > Number(existing.amount)) {
-          return res.status(400).json({
-            success: false,
-            message: "Received payment cannot be greater than total invoice amount.",
-          });
-        }
-      }
 
       const updateData: any = {};
       if (description !== undefined) updateData.description = stripTrailingNoToken(description);
@@ -1138,54 +1117,18 @@ const invoiceController = {
       // -- End Document Number Handling ------------------------------
       if (date !== undefined) updateData.date = new Date(date);
 
-      const existingReceived = toMoneyNumber(existing.received);
       const amountProvided = amount !== undefined;
-      const receivedProvided = received !== undefined;
-      const receivedAmountProvided = hasNonEmptyValue(receivedAmount);
-      const amountPaidProvided = hasNonEmptyValue(amountPaid);
-      const paymentAmountProvided = hasNonEmptyValue(paymentAmount);
       const amountDecimal = amountProvided ? toMoneyNumber(amount) : toMoneyNumber(existing.amount);
-      const explicitPaymentAmount = receivedAmountProvided
-        ? toMoneyNumber(receivedAmount)
-        : amountPaidProvided
-          ? toMoneyNumber(amountPaid)
-          : paymentAmountProvided
-            ? toMoneyNumber(paymentAmount)
-            : 0;
-
-      let receivedDecimal = receivedProvided ? toMoneyNumber(received) : existingReceived;
-      if (!receivedProvided && explicitPaymentAmount > 0) {
-        receivedDecimal = toMoneyNumber(existingReceived + explicitPaymentAmount);
-        updateData.received = receivedDecimal;
-      }
-
       if (amountProvided) updateData.amount = amountDecimal;
-      if (receivedProvided) updateData.received = receivedDecimal;
-      if (amountProvided || receivedProvided || explicitPaymentAmount > 0) {
-        updateData.balanceDue = computeBalanceDue(amountDecimal, receivedDecimal);
-      }
 
       const normalizedChequeNo = normalizeText(chequeNo);
       const normalizedBankName = normalizeText(bankName);
       const normalizedBranchName = normalizeText(branchName);
-      const explicitPaymentMethod = resolvePaymentMethodValue({
-        paymentMode,
-        paymentMethod,
-        paymentSelector,
-        bankSlip,
-      });
-      const isBankBasedMethod = explicitPaymentMethod === PaymentMethod.cheque || explicitPaymentMethod === PaymentMethod.bank_transfer;
 
       if (chequeNo !== undefined || bankName !== undefined || branchName !== undefined || paymentMode !== undefined || paymentMethod !== undefined) {
         updateData.chequeNo = normalizedChequeNo;
         updateData.bankName = normalizedBankName;
         updateData.branchName = normalizedBranchName;
-      }
-
-      if (status === undefined && (amountProvided || receivedProvided)) {
-        if (updateData.balanceDue <= 0) updateData.status = 'paid';
-        else if (receivedDecimal > 0) updateData.status = 'pending';
-        else updateData.status = existing.status;
       }
 
       if (Object.keys(updateData).length === 0 && !itemsProvided && !manualTotalProvided) {
@@ -1195,28 +1138,6 @@ const invoiceController = {
         });
       }
 
-      const receivedDelta = toMoneyNumber(receivedDecimal - existingReceived);
-      const paymentAmountToCreate = receivedDelta > 0
-        ? receivedDelta
-        : explicitPaymentAmount > 0
-          ? explicitPaymentAmount
-          : 0;
-      const paymentMetadataProvided = hasNonEmptyValue(paymentMethod)
-        || hasNonEmptyValue(paymentMode)
-        || hasNonEmptyValue(paymentSelector)
-        || hasNonEmptyValue(bankSlip)
-        || hasNonEmptyValue(chequeNo)
-        || hasNonEmptyValue(bankName)
-        || hasNonEmptyValue(branchName);
-      const shouldCreatePayment = paymentAmountToCreate > 0 && (receivedDelta > 0 || paymentMetadataProvided || explicitPaymentAmount > 0);
-      const paymentMethodValue = resolvePaymentMethodValue({
-        paymentMethod,
-        paymentMode,
-        paymentSelector,
-        bankSlip,
-        docType,
-      });
-      const paymentIsBankBased = paymentMethodValue === PaymentMethod.cheque || paymentMethodValue === PaymentMethod.bank_transfer;
       const actorName = (req as any).user?.username || existing.salesPerson?.name || 'System';
 
       // Use bounded transaction timeout (maxWait: 10s, timeout: 20s) and retry transient P2034 write conflicts.
@@ -1286,7 +1207,6 @@ const invoiceController = {
               finalUpdateData.isManualTotal = manualTotalProvided || Boolean(isManualTotal) || Math.abs(roundingAdj) > 0.001;
               finalUpdateData.roundingAdjustment = roundingAdj;
               finalUpdateData.amount = resolvedFinalAmount;
-              finalUpdateData.balanceDue = computeBalanceDue(resolvedFinalAmount, receivedDecimal);
             } else if (existing.hasLineItems) {
               // All line items removed: restore all previously deducted quantities back to van
               const deltas: InvoiceStockDeltaItem[] = Array.from(oldMap.entries()).map(([pid, info]) => ({
@@ -1319,58 +1239,40 @@ const invoiceController = {
             finalUpdateData.amount = resolvedFinalAmount;
             finalUpdateData.isManualTotal = true;
             finalUpdateData.roundingAdjustment = roundingAdj;
-            finalUpdateData.balanceDue = computeBalanceDue(resolvedFinalAmount, receivedDecimal);
           }
 
-          if (finalUpdateData.amount !== undefined && receivedDecimal > toMoneyNumber(finalUpdateData.amount) + 0.001) {
-            throw new AppError('Received payment cannot be greater than total invoice amount.', 400);
+          // Guard against reducing invoice amount below already-collected payments
+          if (finalUpdateData.amount !== undefined) {
+            const paymentAgg = await tx.payment.aggregate({
+              where: { invoiceId: id },
+              _sum: { amountPaid: true },
+            });
+            const liveReceived = toMoneyNumber(paymentAgg?._sum?.amountPaid ?? 0);
+            if (toMoneyNumber(finalUpdateData.amount) < liveReceived - 0.005) {
+              throw new AppError('Invoice amount cannot be less than total payments already received.', 400);
+            }
           }
 
-          if (status === undefined && finalUpdateData.balanceDue !== undefined) {
-            finalUpdateData.status = finalUpdateData.balanceDue <= 0 ? 'paid' : 'pending';
-          }
+          await tx.invoice.update({
+            where: { id },
+            data: finalUpdateData,
+          });
 
-          const writeOps: Promise<any>[] = [
-            tx.invoice.update({
-              where: { id },
-              data: finalUpdateData,
-            }),
-          ];
+          // Single-source-of-truth recalculation from `payments` table
+          await recalculateInvoiceTotals(tx, id);
 
-          if (shouldCreatePayment) {
-            writeOps.push(
-              tx.payment.create({
-                data: {
-                  invoiceId: id,
-                  date: date ? new Date(date) : new Date(),
-                  amountPaid: paymentAmountToCreate,
-                  description: normalizeOptionalText(paymentDescription),
-                  paymentMethod: paymentMethodValue,
-                  chequeNo: paymentIsBankBased ? normalizedChequeNo : null,
-                  bankName: paymentIsBankBased ? normalizedBankName : null,
-                  branchName: paymentIsBankBased ? normalizedBranchName : null,
-                },
-              }),
-            );
-          }
-
-          await Promise.all(writeOps);
-
-          const [invoice] = await Promise.all([
-            tx.invoice.findUnique({
-              where: { id },
-              include: {
-                store: { select: { id: true, name: true } },
-                salesPerson: { select: { id: true, name: true } },
-                items: { orderBy: { createdAt: 'asc' } },
-                payments: {
-                  orderBy: { date: 'desc' },
-                  select: { id: true, date: true, amountPaid: true, description: true, paymentMethod: true, chequeNo: true, bankName: true, branchName: true },
-                },
+          const invoice = await tx.invoice.findUnique({
+            where: { id },
+            include: {
+              store: { select: { id: true, name: true } },
+              salesPerson: { select: { id: true, name: true } },
+              items: { orderBy: { createdAt: 'asc' } },
+              payments: {
+                orderBy: { date: 'desc' },
+                select: { id: true, date: true, amountPaid: true, description: true, paymentMethod: true, chequeNo: true, bankName: true, branchName: true },
               },
-            }),
-            recomputeStoreOutstandingBalance(tx, existing.storeId),
-          ]);
+            },
+          });
 
           return invoice;
         },

@@ -425,9 +425,9 @@ model DailyVanManifest {
   uncheckedCount     Int       @default(0)
   totalUnits         Float     @default(0)
   totalValue         Float     @default(0)
-  morningCheckedItems Json?
-  eveningCheckedItems Json?
-  itemsSnapshot      Json?
+  morningCheckedItems String?   @db.LongText // Stored as LongText string to match MariaDB LONGTEXT storage and prevent prisma db push warnings (matching Route.deliverySchedule)
+  eveningCheckedItems String?   @db.LongText // Stored as LongText string to match MariaDB LONGTEXT storage and prevent prisma db push warnings (matching Route.deliverySchedule)
+  itemsSnapshot       String?   @db.LongText // Stored as LongText string to match MariaDB LONGTEXT storage and prevent prisma db push warnings (matching Route.deliverySchedule)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 

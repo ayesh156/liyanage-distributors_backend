@@ -1,5 +1,6 @@
-import prisma from '../lib/prisma.ts';
+import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { AppError } from '../utils/appError.ts';
+import { recalculateInvoiceTotals } from './ledger.service.ts';
 import {
   PaymentDTO,
   CreatePaymentInput,
@@ -125,7 +126,7 @@ export class PaymentService {
       throw new AppError('amountPaid must be greater than 0', 400);
     }
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await withTransactionRetry(async (tx) => {
       // 1. Lock and read the invoice within the transaction
       const invoice = await tx.invoice.findUnique({
         where: { id: input.invoiceId },
@@ -140,51 +141,26 @@ export class PaymentService {
       });
 
       if (!invoice) {
-        throw new Error(`Invoice ${input.invoiceId} not found`);
+        throw new AppError(`Invoice ${input.invoiceId} not found`, 404);
       }
 
-      const currentBalance = Number(invoice.balanceDue);
-      const currentReceived = Number(invoice.received);
+      const existingPaidAgg = await tx.payment.aggregate({
+        where: { invoiceId: invoice.id },
+        _sum: { amountPaid: true },
+      });
+      const liveReceived = Number(existingPaidAgg?._sum?.amountPaid ?? 0);
+      const currentBalance = Math.max(0, Number((Number(invoice.amount) - liveReceived).toFixed(2)));
 
       // 2. Validate: prevent over-collection beyond balance due
-      if (payAmount > currentBalance) {
-        throw new Error(
+      if (payAmount > currentBalance + 0.005) {
+        throw new AppError(
           `Payment amount (${payAmount.toFixed(2)}) exceeds outstanding balance (${currentBalance.toFixed(2)}). ` +
           `Maximum collectible: ${currentBalance.toFixed(2)}`,
+          400,
         );
       }
 
-      // 3. Calculate new values
-      const newReceived = currentReceived + payAmount;
-      const newBalanceDue = currentBalance - payAmount;
-
-      // 4. Dynamically determine new status
-      let newStatus = invoice.status;
-      if (newBalanceDue <= 0) {
-        newStatus = 'paid';
-      } else if (newBalanceDue > 0 && newReceived > 0) {
-        newStatus = 'pending';
-      }
-
-      // 5. UPDATE the Invoice ledger
-      const updatedInvoice = await tx.invoice.update({
-        where: { id: input.invoiceId },
-        data: {
-          received: newReceived,
-          balanceDue: newBalanceDue,
-          status: newStatus,
-        },
-        select: {
-          id: true,
-          documentNo: true,
-          amount: true,
-          received: true,
-          balanceDue: true,
-          status: true,
-        },
-      });
-
-      // 6. INSERT the Payment record
+      // 3. INSERT the Payment record
       const payment = await tx.payment.create({
         data: {
           invoiceId: input.invoiceId,
@@ -195,6 +171,9 @@ export class PaymentService {
           chequeNo: input.chequeNo || null,
         },
       });
+
+      // 4. Atomically recalculate invoice totals from payments table
+      const updatedInvoice = await recalculateInvoiceTotals(tx, input.invoiceId);
 
       return { payment: toDTO(payment), invoice: updatedInvoice };
     });
@@ -221,7 +200,7 @@ export class PaymentService {
       }
     }
 
-    const results = await prisma.$transaction(async (tx) => {
+    const results = await withTransactionRetry(async (tx) => {
       const processed: any[] = [];
 
       for (const p of input.payments) {
@@ -233,27 +212,22 @@ export class PaymentService {
         });
 
         if (!invoice) {
-          throw new Error(`Invoice ${p.invoiceId} not found - rolling back all payments`);
+          throw new AppError(`Invoice ${p.invoiceId} not found - rolling back all payments`, 404);
         }
 
-        const currentBalance = Number(invoice.balanceDue);
-        const currentReceived = Number(invoice.received);
+        const existingPaidAgg = await tx.payment.aggregate({
+          where: { invoiceId: invoice.id },
+          _sum: { amountPaid: true },
+        });
+        const liveReceived = Number(existingPaidAgg?._sum?.amountPaid ?? 0);
+        const currentBalance = Math.max(0, Number((Number(invoice.amount) - liveReceived).toFixed(2)));
 
-        if (payAmount > currentBalance) {
-          throw new Error(
+        if (payAmount > currentBalance + 0.005) {
+          throw new AppError(
             `Payment ${payAmount} exceeds balance ${currentBalance} for invoice ${invoice.documentNo}. Rolling back.`,
+            400,
           );
         }
-
-        const newReceived = currentReceived + payAmount;
-        const newBalanceDue = currentBalance - payAmount;
-        const newStatus = newBalanceDue <= 0 ? 'paid' : invoice.status;
-
-        const updatedInvoice = await tx.invoice.update({
-          where: { id: p.invoiceId },
-          data: { received: newReceived, balanceDue: newBalanceDue, status: newStatus },
-          select: { id: true, documentNo: true, amount: true, received: true, balanceDue: true, status: true },
-        });
 
         const payment = await tx.payment.create({
           data: {
@@ -265,6 +239,8 @@ export class PaymentService {
             chequeNo: p.chequeNo || null,
           },
         });
+
+        const updatedInvoice = await recalculateInvoiceTotals(tx, p.invoiceId);
 
         processed.push({ payment: toDTO(payment), invoice: updatedInvoice });
       }
@@ -281,46 +257,18 @@ export class PaymentService {
    * Uses a transaction to ensure atomic reversal.
    */
   static async reverse(id: string): Promise<{ payment: any; invoice: any }> {
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await withTransactionRetry(async (tx) => {
       const payment = await tx.payment.findUnique({
         where: { id },
         select: { id: true, invoiceId: true, amountPaid: true },
       });
 
       if (!payment) {
-        throw new Error('Payment not found');
+        throw new AppError('Payment not found', 404);
       }
-
-      const invoice = await tx.invoice.findUnique({
-        where: { id: payment.invoiceId },
-        select: { id: true, documentNo: true, received: true, balanceDue: true, amount: true, status: true },
-      });
-
-      if (!invoice) {
-        throw new Error('Associated invoice not found');
-      }
-
-      const reversedReceived = Number(invoice.received) - Number(payment.amountPaid);
-      const reversedBalance = Number(invoice.balanceDue) + Number(payment.amountPaid);
-
-      let reversedStatus = invoice.status;
-      if (reversedBalance > 0 && reversedStatus === 'paid') {
-        reversedStatus = 'pending';
-      } else if (reversedBalance <= 0) {
-        reversedStatus = 'paid';
-      }
-
-      const updatedInvoice = await tx.invoice.update({
-        where: { id: payment.invoiceId },
-        data: {
-          received: reversedReceived,
-          balanceDue: reversedBalance,
-          status: reversedStatus,
-        },
-        select: { id: true, documentNo: true, amount: true, received: true, balanceDue: true, status: true },
-      });
 
       await tx.payment.delete({ where: { id: payment.id } });
+      const updatedInvoice = await recalculateInvoiceTotals(tx, payment.invoiceId);
 
       return { payment: { id: payment.id, amountPaid: payment.amountPaid }, invoice: updatedInvoice };
     });

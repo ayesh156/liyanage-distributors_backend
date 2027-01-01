@@ -22,6 +22,37 @@ import type {
 } from '../types/index.ts';
 
 /**
+ * Safely parses a LongText JSON column (or already-parsed array/object) into a JS value.
+ */
+function parseJsonField<T = any[]>(val: unknown, fallback: T = [] as unknown as T): T {
+  if (val === null || val === undefined || val === '') return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return val as T;
+}
+
+/**
+ * Safely serializes an array/object (or valid JSON string) for LongText storage.
+ */
+function stringifyJsonField(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string') {
+    try {
+      JSON.parse(val);
+      return val;
+    } catch {
+      return JSON.stringify(val);
+    }
+  }
+  return JSON.stringify(val);
+}
+
+/**
  * Resolves the vehicle record along with universal "All Routes" dispatch and live SalesPerson records.
  */
 export async function resolveVehicleContext(vehicleId: string = 'VAN-01', tx: any = prisma) {
@@ -154,8 +185,9 @@ export const VanStockService = {
     mainStoreItems.forEach((m) => warehouseStockMap.set(m.productId, m.quantity));
 
     const snapshotMap = new Map<number, any>();
-    if (todayManifest && Array.isArray(todayManifest.itemsSnapshot)) {
-      (todayManifest.itemsSnapshot as any[]).forEach((s) => {
+    const parsedTodaySnapshot = parseJsonField<any[]>(todayManifest?.itemsSnapshot, []);
+    if (Array.isArray(parsedTodaySnapshot)) {
+      parsedTodaySnapshot.forEach((s) => {
         if (s && s.id) snapshotMap.set(s.id, s);
       });
     }
@@ -401,17 +433,20 @@ export const VanStockService = {
     }));
 
     const snapshotMap = new Map<number, any>();
-    if (manifest && Array.isArray(manifest.itemsSnapshot)) {
-      (manifest.itemsSnapshot as any[]).forEach((s) => {
+    const parsedManifestSnapshot = parseJsonField<any[]>(manifest?.itemsSnapshot, []);
+    if (Array.isArray(parsedManifestSnapshot)) {
+      parsedManifestSnapshot.forEach((s) => {
         if (s && (s.id || s.productId)) snapshotMap.set(s.id || s.productId, s);
       });
     }
 
-    const morningCheckedArr: string[] = Array.isArray(manifest?.morningCheckedItems)
-      ? (manifest?.morningCheckedItems as any[]).map(String)
+    const parsedMorning = parseJsonField<any[]>(manifest?.morningCheckedItems, []);
+    const morningCheckedArr: string[] = Array.isArray(parsedMorning)
+      ? parsedMorning.map(String)
       : [];
-    const eveningCheckedArr: string[] = Array.isArray(manifest?.eveningCheckedItems)
-      ? (manifest?.eveningCheckedItems as any[]).map(String)
+    const parsedEvening = parseJsonField<any[]>(manifest?.eveningCheckedItems, []);
+    const eveningCheckedArr: string[] = Array.isArray(parsedEvening)
+      ? parsedEvening.map(String)
       : [];
 
     let totalUnits = 0;
@@ -507,9 +542,9 @@ export const VanStockService = {
             uncheckedCount: totalUnits > 0 ? vanItems.length : 0,
             totalUnits,
             totalValue: Math.round(totalValue * 100) / 100,
-            morningCheckedItems: [],
-            eveningCheckedItems: [],
-            itemsSnapshot: itemsList as any,
+            morningCheckedItems: stringifyJsonField([]),
+            eveningCheckedItems: stringifyJsonField([]),
+            itemsSnapshot: stringifyJsonField(itemsList),
           },
         });
       } catch (err: any) {
@@ -539,8 +574,9 @@ export const VanStockService = {
 
     return {
       ...manifest,
-      morningCheckedItems: manifest.morningCheckedItems || [],
-      eveningCheckedItems: manifest.eveningCheckedItems || [],
+      morningCheckedItems: parseJsonField(manifest.morningCheckedItems, []),
+      eveningCheckedItems: parseJsonField(manifest.eveningCheckedItems, []),
+      itemsSnapshot: parseJsonField(manifest.itemsSnapshot, []),
       manifestDate: manifest.manifestDate.toISOString(),
       ownerSignedAt: manifest.ownerSignedAt ? manifest.ownerSignedAt.toISOString() : null,
       repSignedAt: manifest.repSignedAt ? manifest.repSignedAt.toISOString() : null,
@@ -563,14 +599,15 @@ export const VanStockService = {
 
     return manifests.map((m) => ({
       ...m,
-      morningCheckedItems: m.morningCheckedItems || [],
-      eveningCheckedItems: m.eveningCheckedItems || [],
+      morningCheckedItems: parseJsonField(m.morningCheckedItems, []),
+      eveningCheckedItems: parseJsonField(m.eveningCheckedItems, []),
+      itemsSnapshot: parseJsonField(m.itemsSnapshot, []),
       manifestDate: m.manifestDate.toISOString(),
       ownerSignedAt: m.ownerSignedAt ? m.ownerSignedAt.toISOString() : null,
       repSignedAt: m.repSignedAt ? m.repSignedAt.toISOString() : null,
       createdAt: m.createdAt.toISOString(),
       updatedAt: m.updatedAt.toISOString(),
-      items: (m.itemsSnapshot as any) || [],
+      items: parseJsonField(m.itemsSnapshot, []),
     }));
   },
 
@@ -1866,7 +1903,7 @@ export const VanStockService = {
           ownerSignedBy: signer,
           ownerSignedAt: targetDate,
           status: 'DISPATCHED',
-          itemsSnapshot: itemsList as any,
+          itemsSnapshot: stringifyJsonField(itemsList),
           totalUnits,
           totalValue: Math.round(totalValue * 100) / 100,
           repSignatureData: null,
@@ -1893,7 +1930,7 @@ export const VanStockService = {
           ownerSignedBy: signer,
           ownerSignedAt: targetDate,
           status: 'DISPATCHED',
-          itemsSnapshot: itemsList as any,
+          itemsSnapshot: stringifyJsonField(itemsList),
           totalUnits,
           totalValue: Math.round(totalValue * 100) / 100,
           repSignatureData: null,
@@ -1912,7 +1949,7 @@ export const VanStockService = {
           ownerSignedBy: signer,
           ownerSignedAt: targetDate,
           status: 'DISPATCHED',
-          itemsSnapshot: itemsList as any,
+          itemsSnapshot: stringifyJsonField(itemsList),
           totalUnits,
           totalValue: Math.round(totalValue * 100) / 100,
           repSignatureData: null,
@@ -1936,7 +1973,7 @@ export const VanStockService = {
           ownerSignedBy: signer,
           ownerSignedAt: targetDate,
           status: 'DISPATCHED',
-          itemsSnapshot: itemsList as any,
+          itemsSnapshot: stringifyJsonField(itemsList),
           totalUnits,
           totalValue: Math.round(totalValue * 100) / 100,
         },
@@ -1956,6 +1993,9 @@ export const VanStockService = {
       success: true,
       manifest: {
         ...updated,
+        morningCheckedItems: parseJsonField(updated.morningCheckedItems, []),
+        eveningCheckedItems: parseJsonField(updated.eveningCheckedItems, []),
+        itemsSnapshot: itemsList,
         manifestDate: updated.manifestDate.toISOString(),
         ownerSignedAt: updated.ownerSignedAt ? updated.ownerSignedAt.toISOString() : null,
         repSignedAt: updated.repSignedAt ? updated.repSignedAt.toISOString() : null,
@@ -2127,8 +2167,8 @@ export const VanStockService = {
         repSignedAt: manifest.manifestDate || now,
         status: finalStatus,
         uncheckedCount,
-        morningCheckedItems: morningCheckedItems as any,
-        itemsSnapshot: itemsList as any,
+        morningCheckedItems: stringifyJsonField(morningCheckedItems),
+        itemsSnapshot: stringifyJsonField(itemsList),
       },
     });
 
@@ -2152,7 +2192,8 @@ export const VanStockService = {
         ...updatedManifest,
         repSignature: updatedManifest.repSignatureData,
         morningCheckedItems,
-        eveningCheckedItems: updatedManifest.eveningCheckedItems || [],
+        eveningCheckedItems: parseJsonField(updatedManifest.eveningCheckedItems, []),
+        itemsSnapshot: itemsList,
         manifestDate: updatedManifest.manifestDate.toISOString(),
         ownerSignedAt: updatedManifest.ownerSignedAt ? updatedManifest.ownerSignedAt.toISOString() : null,
         repSignedAt: updatedManifest.repSignedAt ? updatedManifest.repSignedAt.toISOString() : null,
@@ -2271,11 +2312,13 @@ export const VanStockService = {
       const pidStr = targetItem?.productId ? String(targetItem.productId) : '';
       const idStr = String(itemId);
 
-      let morningChecked: string[] = Array.isArray(manifest.morningCheckedItems)
-        ? (manifest.morningCheckedItems as any[]).map(String)
+      const parsedMorning = parseJsonField<any[]>(manifest.morningCheckedItems, []);
+      let morningChecked: string[] = Array.isArray(parsedMorning)
+        ? parsedMorning.map(String)
         : [];
-      let eveningChecked: string[] = Array.isArray(manifest.eveningCheckedItems)
-        ? (manifest.eveningCheckedItems as any[]).map(String)
+      const parsedEvening = parseJsonField<any[]>(manifest.eveningCheckedItems, []);
+      let eveningChecked: string[] = Array.isArray(parsedEvening)
+        ? parsedEvening.map(String)
         : [];
 
       if (type === 'morning') {
@@ -2297,9 +2340,10 @@ export const VanStockService = {
       }
 
       let uncheckedCount = 0;
-      let updatedSnapshot = manifest.itemsSnapshot;
-      if (Array.isArray(manifest.itemsSnapshot)) {
-        updatedSnapshot = (manifest.itemsSnapshot as any[]).map((snap) => {
+      const parsedSnapshot = parseJsonField<any[]>(manifest.itemsSnapshot, []);
+      let updatedSnapshot: any[] = Array.isArray(parsedSnapshot) ? parsedSnapshot : [];
+      if (updatedSnapshot.length > 0) {
+        updatedSnapshot = updatedSnapshot.map((snap) => {
           if (snap.id === itemId || (targetItem?.productId && snap.productId === targetItem.productId)) {
             const updated = {
               ...snap,
@@ -2317,10 +2361,10 @@ export const VanStockService = {
       await prisma.dailyVanManifest.update({
         where: { id: manifest.id },
         data: {
-          itemsSnapshot: updatedSnapshot as any,
+          itemsSnapshot: stringifyJsonField(updatedSnapshot),
           uncheckedCount,
-          morningCheckedItems: morningChecked as any,
-          eveningCheckedItems: eveningChecked as any,
+          morningCheckedItems: stringifyJsonField(morningChecked),
+          eveningCheckedItems: stringifyJsonField(eveningChecked),
         },
       });
     }
@@ -2385,20 +2429,21 @@ export const VanStockService = {
         manifest = await tx.dailyVanManifest.upsert({
           where: { manifestNo },
           update: {
-            eveningCheckedItems: eveningCheckedItems as any,
+            eveningCheckedItems: stringifyJsonField(eveningCheckedItems),
           },
           create: {
             manifestNo,
             manifestDate: targetDate,
             vehicleId,
             status: 'DRAFT',
-            eveningCheckedItems: eveningCheckedItems as any,
+            eveningCheckedItems: stringifyJsonField(eveningCheckedItems),
           },
         });
       } else {
-        let updatedSnapshot = manifest.itemsSnapshot;
-        if (Array.isArray(manifest.itemsSnapshot)) {
-          updatedSnapshot = (manifest.itemsSnapshot as any[]).map((snap) => {
+        const parsedSnapshot = parseJsonField<any[]>(manifest.itemsSnapshot, []);
+        let updatedSnapshot: any[] = Array.isArray(parsedSnapshot) ? parsedSnapshot : [];
+        if (updatedSnapshot.length > 0) {
+          updatedSnapshot = updatedSnapshot.map((snap) => {
             const isReconciled =
               eveningCheckedItems.includes(snap.sku) ||
               eveningCheckedItems.includes(String(snap.id)) ||
@@ -2414,8 +2459,8 @@ export const VanStockService = {
         manifest = await tx.dailyVanManifest.update({
           where: { id: manifest.id },
           data: {
-            eveningCheckedItems: eveningCheckedItems as any,
-            itemsSnapshot: updatedSnapshot as any,
+            eveningCheckedItems: stringifyJsonField(eveningCheckedItems),
+            itemsSnapshot: stringifyJsonField(updatedSnapshot),
           },
         });
       }
@@ -2427,6 +2472,9 @@ export const VanStockService = {
         eveningCheckedItems,
         manifest: {
           ...manifest,
+          morningCheckedItems: parseJsonField(manifest.morningCheckedItems, []),
+          eveningCheckedItems,
+          itemsSnapshot: parseJsonField(manifest.itemsSnapshot, []),
           manifestDate: manifest.manifestDate.toISOString(),
           ownerSignedAt: manifest.ownerSignedAt ? manifest.ownerSignedAt.toISOString() : null,
           repSignedAt: manifest.repSignedAt ? manifest.repSignedAt.toISOString() : null,
@@ -2547,9 +2595,9 @@ export async function syncInvoiceVanStockDelta(
           uncheckedCount: 0,
           totalUnits: 0,
           totalValue: 0,
-          morningCheckedItems: [],
-          eveningCheckedItems: [],
-          itemsSnapshot: [],
+          morningCheckedItems: stringifyJsonField([]),
+          eveningCheckedItems: stringifyJsonField([]),
+          itemsSnapshot: stringifyJsonField([]),
         },
       });
     } catch (err: any) {
@@ -2709,8 +2757,9 @@ export async function syncInvoiceVanStockDelta(
     let totalUnits = 0;
     let totalValue = 0;
     const existingSnapMap = new Map<number, any>();
-    if (Array.isArray(manifest.itemsSnapshot)) {
-      (manifest.itemsSnapshot as any[]).forEach((s) => {
+    const parsedExistingSnap = parseJsonField<any[]>(manifest.itemsSnapshot, []);
+    if (Array.isArray(parsedExistingSnap)) {
+      parsedExistingSnap.forEach((s) => {
         if (s?.productId) existingSnapMap.set(Number(s.productId), s);
       });
     }
@@ -2744,7 +2793,7 @@ export async function syncInvoiceVanStockDelta(
       data: {
         totalUnits,
         totalValue: Math.round(totalValue * 100) / 100,
-        itemsSnapshot: updatedSnapshot as any,
+        itemsSnapshot: stringifyJsonField(updatedSnapshot),
       },
     });
   }

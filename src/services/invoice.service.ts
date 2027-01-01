@@ -1,6 +1,7 @@
 import prisma, { withTransactionRetry } from '../lib/prisma.ts';
 import { AppError } from '../utils/appError.ts';
 import { syncInvoiceVanStockDelta, type InvoiceStockDeltaItem } from './vanStock.service.ts';
+import { recalculateInvoiceTotals } from './ledger.service.ts';
 import {
   InvoiceDTO,
   CreateInvoiceInput,
@@ -475,32 +476,9 @@ export class InvoiceService {
     if (payload.docNo !== undefined) updateData.documentNo = String(payload.docNo).trim();
     if (payload.date !== undefined) updateData.date = new Date(payload.date);
 
-    const existingReceived = toMoneyNumber(existing.received);
     const amountProvided = payload.amount !== undefined;
-    const receivedProvided = payload.received !== undefined;
-    const receivedAmountProvided = hasNonEmptyValue(payload.receivedAmount);
-    const amountPaidProvided = hasNonEmptyValue(payload.amountPaid);
-    const paymentAmountProvided = hasNonEmptyValue(payload.paymentAmount);
     const amountDecimal = amountProvided ? toMoneyNumber(payload.amount) : toMoneyNumber(existing.amount);
-    const explicitPaymentAmount = receivedAmountProvided
-      ? toMoneyNumber(payload.receivedAmount)
-      : amountPaidProvided
-        ? toMoneyNumber(payload.amountPaid)
-        : paymentAmountProvided
-          ? toMoneyNumber(payload.paymentAmount)
-          : 0;
-
-    let receivedDecimal = receivedProvided ? toMoneyNumber(payload.received) : existingReceived;
-    if (!receivedProvided && explicitPaymentAmount > 0) {
-      receivedDecimal = toMoneyNumber(existingReceived + explicitPaymentAmount);
-      updateData.received = receivedDecimal;
-    }
-
     if (amountProvided) updateData.amount = amountDecimal;
-    if (receivedProvided) updateData.received = receivedDecimal;
-    if (amountProvided || receivedProvided || explicitPaymentAmount > 0) {
-      updateData.balanceDue = computeBalanceDue(amountDecimal, receivedDecimal);
-    }
 
     const chequeTransaction = isChequeTransaction(payload);
     const normalizedChequeNo = normalizeOptionalText(payload.chequeNo, null);
@@ -521,12 +499,6 @@ export class InvoiceService {
       updateData.branchName = chequeTransaction ? normalizedBranchName : null;
     }
 
-    if (payload.status === undefined && (amountProvided || receivedProvided || explicitPaymentAmount > 0)) {
-      if (updateData.balanceDue <= 0) updateData.status = 'paid';
-      else if (receivedDecimal > 0) updateData.status = 'pending';
-      else updateData.status = existing.status;
-    }
-
     if (Object.keys(updateData).length === 0) {
       throw new AppError(
         'No updatable fields provided. Use payment endpoints for financial adjustments.',
@@ -534,61 +506,34 @@ export class InvoiceService {
       );
     }
 
-    const receivedDelta = toMoneyNumber(receivedDecimal - existingReceived);
-    const paymentAmountToCreate = receivedDelta > 0
-      ? receivedDelta
-      : explicitPaymentAmount > 0
-        ? explicitPaymentAmount
-        : 0;
-    const paymentMetadataProvided = hasNonEmptyValue(payload.paymentMethod)
-      || hasNonEmptyValue(payload.paymentMode)
-      || hasNonEmptyValue(payload.paymentSelector)
-      || hasNonEmptyValue(payload.bankSlip)
-      || hasNonEmptyValue(payload.chequeNo)
-      || hasNonEmptyValue(payload.bankName)
-      || hasNonEmptyValue(payload.branchName);
-    const shouldCreatePayment = paymentAmountToCreate > 0 && (receivedDelta > 0 || paymentMetadataProvided || explicitPaymentAmount > 0);
-    const paymentMethodValue = resolvePaymentMethodValue(payload);
-
     const updated = await withTransactionRetry(
       async (tx) => {
-        const writeOps: Promise<any>[] = [
-          tx.invoice.update({
-            where: { id },
-            data: updateData,
-          }),
-        ];
-
-        if (shouldCreatePayment) {
-          writeOps.push(
-            tx.payment.create({
-              data: {
-                invoiceId: id,
-                date: payload.date ? new Date(payload.date) : new Date(),
-                amountPaid: paymentAmountToCreate,
-                description: normalizeOptionalText(payload.paymentDescription),
-                paymentMethod: paymentMethodValue as any,
-                chequeNo: chequeTransaction ? normalizedChequeNo : null,
-                bankName: chequeTransaction ? normalizedBankName : null,
-                branchName: chequeTransaction ? normalizedBranchName : null,
-              },
-            }),
-          );
+        if (updateData.amount !== undefined) {
+          const paymentAgg = await tx.payment.aggregate({
+            where: { invoiceId: id },
+            _sum: { amountPaid: true },
+          });
+          const liveReceived = toMoneyNumber(paymentAgg?._sum?.amountPaid ?? 0);
+          if (toMoneyNumber(updateData.amount) < liveReceived - 0.005) {
+            throw new AppError('Invoice amount cannot be less than total payments already received.', 400);
+          }
         }
 
-        await Promise.all(writeOps);
+        await tx.invoice.update({
+          where: { id },
+          data: updateData,
+        });
 
-        const [updatedInvoice] = await Promise.all([
-          tx.invoice.findUnique({
-            where: { id },
-            include: {
-              store: { select: { id: true, name: true } },
-              salesPerson: { select: { id: true, name: true } },
-              payments: { orderBy: { date: 'desc' } },
-            },
-          }),
-          recomputeStoreOutstandingBalance(tx, existing.storeId),
-        ]);
+        await recalculateInvoiceTotals(tx, id);
+
+        const updatedInvoice = await tx.invoice.findUnique({
+          where: { id },
+          include: {
+            store: { select: { id: true, name: true } },
+            salesPerson: { select: { id: true, name: true } },
+            payments: { orderBy: { date: 'desc' } },
+          },
+        });
 
         return updatedInvoice;
       },
